@@ -29,7 +29,7 @@ jobs:
           # The MSRV the manifest claims. If this job fails, either the code or the
           # claim is wrong; both are bugs.
           - os: ubuntu-latest
-            rust: "1.94"
+            rust: "1.88"
           - os: ubuntu-latest
             rust: beta
     steps:
@@ -46,6 +46,13 @@ jobs:
       # because the integration tests are written against it — without it this job
       # compiled nothing and reported success for it.
       - run: cargo test --features std,testing
+      # Cargo unifies features, so any crate in a consumer's build can turn on
+      # `arbitrary_precision`. Decoding must not notice (D61). `interop_s2energy` is left
+      # out: the official crate fails under it.
+      - run: >
+          cargo test --all-features --features serde_json/arbitrary_precision
+          --lib --test official_examples --test properties --test conversations
+          --test model_matches_schema
 
   # The engines are meant to run on a controller with no operating system. A crate that
   # only claims `no_std` is a crate that is not `no_std`, so we build for a target that

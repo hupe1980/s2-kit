@@ -25,6 +25,12 @@ use super::{Duration, Id, NumberRange, Timestamp};
 // ---------------------------------------------------------------------------
 
 /// The storage whose fill level the CEM is planning against.
+///
+/// **S2 has no unit for the fill level.** It is whatever the Resource Manager measures:
+/// a state of charge in %, a buffer temperature in °C, an energy in kWh. Only the optional,
+/// free-text [`fill_level_label`](Self::fill_level_label) hints at it. A converter that
+/// needs energy must be told the unit out of band, and must refuse a device it was not
+/// told about.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[serde(deny_unknown_fields)]
 #[builder(on(String, into))]
@@ -32,8 +38,8 @@ pub struct StorageDescription {
     /// Human-readable, for debugging only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_label: Option<String>,
-    /// What the fill level is measured in — "percentage state of charge", "temperature
-    /// in Celsius". For humans; nothing computes with it.
+    /// What the fill level is measured in, as free text: "percentage state of charge",
+    /// "temperature in Celsius". For humans: there is no unit field to parse.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill_level_label: Option<String>,
     /// Whether a [`LeakageBehaviour`] may follow.

@@ -298,12 +298,11 @@ pub fn decode_with(text: &str, options: &DecodeOptions) -> Result<Decoded, Decod
 
     let (message, pruned) = match options.strictness {
         Strictness::Strict => {
-            let message =
-                serde_json::from_str::<Message>(text).map_err(|e| DecodeError::Schema {
-                    kind,
-                    reason: e.to_string(),
-                    peek: peek.clone(),
-                })?;
+            let message = Message::decode_as(kind, text).map_err(|e| DecodeError::Schema {
+                kind,
+                reason: e.to_string(),
+                peek: peek.clone(),
+            })?;
             (message, Vec::new())
         }
         Strictness::Lenient => {
@@ -318,12 +317,14 @@ pub fn decode_with(text: &str, options: &DecodeOptions) -> Result<Decoded, Decod
             // and absent from v1.0.0. Pruning against the wrong one removes a required
             // field and then refuses the message for missing it.
             crate::schema::prune_unknown(&mut value, kind.as_str(), options.profile, &mut pruned);
-            let message =
-                serde_json::from_value::<Message>(value).map_err(|e| DecodeError::Schema {
-                    kind,
-                    reason: e.to_string(),
-                    peek: peek.clone(),
-                })?;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("message_type");
+            }
+            let message = Message::from_payload(kind, value).map_err(|e| DecodeError::Schema {
+                kind,
+                reason: e.to_string(),
+                peek: peek.clone(),
+            })?;
             (message, pruned)
         }
     };

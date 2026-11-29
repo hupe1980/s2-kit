@@ -59,6 +59,17 @@
 //! generated from a modified copy of them, and the layer above it is a
 //! [rule-numbered semantic validator](validate) for everything JSON Schema cannot express.
 //!
+//! # Numbers
+//!
+//! S2 numbers are JSON `number`s, held as `f64`. Decoding is correctly rounded and encoding
+//! writes the shortest decimal that reads back to the same `f64`, so **a decimal of at most
+//! 15 significant digits comes back equal in value to what the peer wrote**: `1234.5` stays
+//! `1234.5`, and a converter to whole watts that refuses `0.1` refuses only what was sent.
+//! Past 15 digits two decimals can share an `f64`, and `1234` comes back as `1234.0`. The
+//! number's text is not kept. That would need `serde_json`'s `arbitrary_precision`, which
+//! Cargo unifies across the whole build. Decoding works whether another crate turns it on
+//! or not.
+//!
 //! # Features
 //!
 //! | Feature | Enables |
@@ -71,7 +82,7 @@
 //! | `discovery` | DNS-SD advertise and browse of `_s2connect._tcp`. |
 //! | `tls-ring` *(default)* | `ring` as the bundled TLS cryptography; no `cmake` to cross-compile. |
 //! | `tls-aws-lc-rs` | `aws-lc-rs` instead: FIPS-certifiable, post-quantum. Exactly one is linked. |
-//! | `jiff` / `time` / `chrono` | [`Timestamp`] conversions, with the crate re-exported. |
+//! | `jiff` / `time` | [`Timestamp`] and [`Duration`] conversions, with the crate re-exported. |
 //! | `testing` | Fixtures, the two-engine harness, the in-memory pipe, and `.s2log` transcripts read as well as written. |
 //! | `schemars` | `JsonSchema` for this crate's own types, for the equivalence check. |
 //! | `tracing` | A span per session and an event per message from the drivers, keyed by `message_id`; never a payload. |
@@ -149,9 +160,6 @@ pub mod prelude {
 // version this crate was built against instead of keeping a major in step by hand. A
 // drifted one otherwise reports `expected MaybeTlsStream<TcpStream>, found
 // MaybeTlsStream<TcpStream>`.
-#[cfg(feature = "chrono")]
-#[cfg_attr(docsrs, doc(cfg(feature = "chrono")))]
-pub use chrono;
 #[cfg(feature = "jiff")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jiff")))]
 pub use jiff;

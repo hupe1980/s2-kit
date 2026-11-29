@@ -65,7 +65,7 @@ impl LongPoll {
     /// identifiers once, the table is full for ever, and every genuine device after that
     /// is ignored. A device that is really waiting polls every twenty seconds; one silent
     /// for five minutes has gone, and its slot is free again.
-    pub(super) const SEEN_TTL: core::time::Duration = core::time::Duration::from_mins(5);
+    pub(super) const SEEN_TTL: core::time::Duration = core::time::Duration::from_secs(5 * 60);
 
     /// The most nodes one poll may ask about. "The client can represent multiple nodes" is
     /// not "the client can represent every node".
@@ -104,10 +104,13 @@ impl LongPoll {
 
     /// Record what this poll told us, and take whatever is queued for its nodes.
     fn take(&self, nodes: &[WaitForPairing]) -> Vec<WaitInstruction> {
+        self.take_at(nodes, std::time::Instant::now())
+    }
+
+    fn take_at(&self, nodes: &[WaitForPairing], now: std::time::Instant) -> Vec<WaitInstruction> {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
-        let now = std::time::Instant::now();
         state
             .seen
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < Self::SEEN_TTL);
@@ -177,5 +180,61 @@ impl LongPoll {
             return Vec::new();
         }
         self.take(nodes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn poll(id: &str) -> WaitForPairing {
+        WaitForPairing {
+            client_node_id: NodeId::parse(id).unwrap(),
+            client_node_description: None,
+            client_endpoint_description: None,
+            error_message: None,
+        }
+    }
+
+    /// FR-021: a node silent for `SEEN_TTL` gives its slot back.
+    #[test]
+    fn a_node_that_stops_polling_is_forgotten() {
+        let queue = LongPoll::default();
+        let start = Instant::now();
+        queue.take_at(&[poll("rm-1")], start);
+        assert_eq!(queue.waiting().len(), 1);
+
+        let just_inside = start + core::time::Duration::from_secs(LongPoll::SEEN_TTL.as_secs() - 1);
+        queue.take_at(&[poll("rm-2")], just_inside);
+        assert_eq!(queue.waiting().len(), 2, "rm-1 is still remembered");
+
+        queue.take_at(&[poll("rm-2")], start + LongPoll::SEEN_TTL);
+        let waiting: Vec<_> = queue.waiting().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(waiting, [NodeId::parse("rm-2").unwrap()]);
+    }
+
+    #[test]
+    fn a_full_table_frees_up_once_the_strangers_go_quiet() {
+        let queue = LongPoll::default();
+        let start = Instant::now();
+        for n in 0..LongPoll::MAX_WAITING {
+            queue.take_at(&[poll(&alloc::format!("stranger-{n}"))], start);
+        }
+        queue.take_at(&[poll("rm-1")], start);
+        assert!(
+            !queue
+                .waiting()
+                .iter()
+                .any(|(id, _)| *id == NodeId::parse("rm-1").unwrap()),
+            "full"
+        );
+
+        queue.take_at(&[poll("rm-1")], start + LongPoll::SEEN_TTL);
+        assert_eq!(
+            queue.waiting().len(),
+            1,
+            "the strangers expired; rm-1 got a slot"
+        );
     }
 }

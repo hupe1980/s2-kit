@@ -56,3 +56,6 @@ lcov.info
 
 # Zola build output
 site/public/
+
+# Bug reports and feature requests for other crates, written while working here.
+/FEEDBACK_*.md

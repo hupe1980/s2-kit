@@ -20,9 +20,8 @@ use crate::types::{Id, ddbc, frbc, ombc, pebc, ppbc};
 
 /// Any S2 message.
 ///
-/// The enum is internally tagged by `message_type`, exactly as the wire is, so
-/// serialising a `Message` produces a complete S2 message and deserialising one accepts
-/// any of the 36.
+/// Tagged by `message_type`, exactly as the wire is: serialising a `Message` produces a
+/// complete S2 message, and deserialising one accepts any of the 36.
 ///
 /// ```
 /// use s2_kit::{Message, types::frbc};
@@ -41,7 +40,10 @@ use crate::types::{Id, ddbc, frbc, ombc, pebc, ppbc};
 /// Large payloads are boxed so that the enum stays small enough to pass by value and to
 /// keep a queue of pending messages compact; [`From`] is implemented for every payload
 /// type and does the boxing for you.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// `Deserialize` is written by hand, below: the derived one for an internally tagged enum
+// buffers through serde's `Content`, which cannot read a number once another crate in the
+// build turns on `serde_json/arbitrary_precision` (D61).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "message_type")]
 #[non_exhaustive]
 pub enum Message {
@@ -556,7 +558,8 @@ impl Message {
     }
 }
 
-/// Generates the `From<Payload> for Message` conversions, boxing where the variant does.
+/// Generates the `From<Payload> for Message` conversions, boxing where the variant does,
+/// and the payload decoder `Message::deserialize` dispatches to.
 macro_rules! from_payload {
     ($($ty:ty => $variant:ident $(, $boxed:tt)?);* $(;)?) => {
         $(impl From<$ty> for Message {
@@ -564,6 +567,19 @@ macro_rules! from_payload {
                 Message::$variant(from_payload!(@wrap value $(, $boxed)?))
             }
         })*
+
+        impl Message {
+            /// Decode the payload of a message of `kind`. The deserializer must not yield a
+            /// `message_type` key.
+            pub(crate) fn from_payload<'de, D: serde::Deserializer<'de>>(
+                kind: MessageKind,
+                payload: D,
+            ) -> Result<Self, D::Error> {
+                match kind {
+                    $(MessageKind::$variant => <$ty>::deserialize(payload).map(Self::from),)*
+                }
+            }
+        }
     };
     (@wrap $v:ident) => { $v };
     (@wrap $v:ident, box) => { Box::new($v) };
@@ -607,6 +623,150 @@ from_payload![
     ddbc::PresentDemandStatus => DdbcPresentDemandStatus;
     ddbc::Instruction => DdbcInstruction, box;
 ];
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object_mut() else {
+            return Err(D::Error::custom("an S2 message must be a JSON object"));
+        };
+        let tag = match object.remove("message_type") {
+            Some(serde_json::Value::String(tag)) => tag,
+            Some(_) => return Err(D::Error::custom("`message_type` must be a string")),
+            None => return Err(D::Error::missing_field("message_type")),
+        };
+        let kind = MessageKind::from_wire(&tag)
+            .ok_or_else(|| D::Error::custom(alloc::format!("unknown message_type `{tag}`")))?;
+        Self::from_payload(kind, value).map_err(D::Error::custom)
+    }
+}
+
+impl Message {
+    /// Decode `text`, already known to be a message of `kind`, straight into its payload
+    /// type: no buffering, so it is both faster than [`Message::deserialize`] and immune to
+    /// `arbitrary_precision`, and errors keep their line and column.
+    pub(crate) fn decode_as(kind: MessageKind, text: &str) -> Result<Self, serde_json::Error> {
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        let message = Self::from_payload(kind, skip_tag::SkipTag(&mut deserializer))?;
+        deserializer.end()?;
+        Ok(message)
+    }
+}
+
+/// A deserializer that hides the `message_type` key of the object it reads.
+mod skip_tag {
+    use alloc::string::String;
+    use core::fmt;
+    use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    pub(super) struct SkipTag<D>(pub(super) D);
+
+    impl<'de, D: Deserializer<'de>> Deserializer<'de> for SkipTag<D> {
+        type Error = D::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+            self.0.deserialize_map(Wrap(visitor))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            struct enum identifier ignored_any
+        }
+    }
+
+    struct Wrap<V>(V);
+
+    impl<'de, V: Visitor<'de>> Visitor<'de> for Wrap<V> {
+        type Value = V::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.expecting(f)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+            self.0.visit_map(Skipping(map))
+        }
+    }
+
+    struct Skipping<A>(A);
+
+    /// A key, borrowed from the input where it had no escapes.
+    enum Key<'de> {
+        Borrowed(&'de str),
+        Owned(String),
+    }
+
+    impl Key<'_> {
+        fn as_str(&self) -> &str {
+            match self {
+                Key::Borrowed(s) => s,
+                Key::Owned(s) => s,
+            }
+        }
+    }
+
+    struct KeySeed;
+
+    impl<'de> DeserializeSeed<'de> for KeySeed {
+        type Value = Key<'de>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Key<'de>, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for KeySeed {
+        type Value = Key<'de>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a property name")
+        }
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Key<'de>, E> {
+            Ok(Key::Borrowed(v))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Key<'de>, E> {
+            Ok(Key::Owned(v.into()))
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for Skipping<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            loop {
+                let Some(key) = self.0.next_key_seed(KeySeed)? else {
+                    return Ok(None);
+                };
+                if key.as_str() == "message_type" {
+                    self.0.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                return match key {
+                    Key::Borrowed(k) => seed
+                        .deserialize(de::value::BorrowedStrDeserializer::new(k))
+                        .map(Some),
+                    Key::Owned(k) => seed
+                        .deserialize(de::IntoDeserializer::<A::Error>::into_deserializer(k))
+                        .map(Some),
+                };
+            }
+        }
+
+        fn next_value_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<T::Value, A::Error> {
+            self.0.next_value_seed(seed)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -714,6 +874,33 @@ mod tests {
         assert!(serde_json::from_str::<Message>(ok).is_ok());
         let bad = r#"{"message_type":"FRBC.StorageStatus","message_id":"m1","present_fill_level":1.0,"extra":1}"#;
         assert!(serde_json::from_str::<Message>(bad).is_err());
+    }
+
+    /// SR-001: CI runs this module with `serde_json/arbitrary_precision` on as well.
+    #[test]
+    fn numbers_decode_whatever_serde_json_features_the_build_unifies() {
+        let json =
+            r#"{"message_type":"FRBC.StorageStatus","message_id":"m1","present_fill_level":52.5}"#;
+        match serde_json::from_str::<Message>(json).unwrap() {
+            Message::FrbcStorageStatus(s) => assert_eq!(s.present_fill_level, 52.5),
+            other => panic!("decoded as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unknown_tag_says_which() {
+        use alloc::string::ToString;
+        let error = |json| {
+            serde_json::from_str::<Message>(json)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(r#"{"message_id":"m1"}"#).contains("missing field `message_type`"));
+        assert!(
+            error(r#"{"message_type":"FRBC.Nope"}"#).contains("unknown message_type `FRBC.Nope`")
+        );
+        assert!(error(r#"{"message_type":7}"#).contains("must be a string"));
+        assert!(error("[]").contains("JSON object"));
     }
 
     #[test]

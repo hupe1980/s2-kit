@@ -7,7 +7,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # `chrono` is unmaintained. `s2-kit` dropped its `chrono` feature for it; the only path
+    # left is the `s2energy` dev-dependency, which the ban below confines it to.
+    { id = "RUSTSEC-2026-0543", reason = "dev-only, through s2energy" },
+]
 
 [licenses]
 version = 2
@@ -39,6 +43,7 @@ deny = [
     { name = "openssl-sys" },
     { name = "native-tls" },
     { name = "async-std" },
+    { name = "chrono", wrappers = ["s2energy"] },
 ]
 
 [sources]

@@ -8,6 +8,40 @@ identifiers (`S2-FRBC-004`) and the `D`, `R`, `E` and `I` numbers cited from the
 their meaning, and a change to what a rule means gets a new identifier rather than a new
 definition.
 
+## [0.5.0] — 2026-11-29
+
+Breaking. Fits the rest of the stack: Rust 1.88, `jiff` 1, numbers that survive feature
+unification.
+
+### Breaking
+
+- **`jiff` 0.2 → 1.** `pub use jiff` re-exports `jiff` 1.
+- `From<Timestamp> for jiff::Timestamp` → `TryFrom`, failing with `TimeOutOfRange`. **⚠️ It
+  returned the Unix epoch** for an instant outside `jiff`'s range (years −9999…9999).
+- `TryFrom<jiff::Timestamp> for Timestamp` → `From`. It is exact, including before 1970:
+  every fractional pre-1970 instant used to be refused.
+- **The `chrono` feature is removed.** `chrono` is unmaintained (RUSTSEC-2026-0543); use
+  `jiff` or `time`.
+
+### Added
+
+- `From<Duration> for jiff::SignedDuration`, `TryFrom<jiff::SignedDuration> for Duration`
+  (refuses negative spans, truncates to whole milliseconds).
+- The crate docs state what an `f64` off the wire preserves: a decimal of up to 15
+  significant digits comes back equal to what was written. A property test holds it.
+- `FRBC.StorageDescription` documents that S2 carries no fill-level unit.
+
+### Changed
+
+- MSRV 1.94 → **1.88**. The lockfile resolves `uuid` 1.26, the last release on 1.88.
+
+### Fixed
+
+- **Decoding failed for every message with a number** when any crate in the build enabled
+  `serde_json/arbitrary_precision`, which Cargo unifies. `decode` now reads the payload
+  type straight from the text, with no buffering: 13–27 % faster, and schema errors carry
+  a line and column. CI runs the suite with the feature on.
+
 ## [0.4.0] — 2026-11-14
 
 Breaking. S2 Connect conformance, and per-session tracing.
@@ -300,7 +334,8 @@ First release. Implements **S2 JSON v1.0.0** and **S2 Connect 1.0.0**.
   own published examples. The fixtures are kept verbatim and the findings asserted by
   name.
 
-[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/hupe1980/s2-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/s2-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/s2-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/s2-kit/compare/v0.1.0...v0.2.0

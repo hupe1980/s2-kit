@@ -282,6 +282,83 @@ async fn a_session_is_initiated_against_the_pinned_certificate() {
     let _ = harness.shutdown.send(());
 }
 
+/// FR-009: a transport failure leaves `client::Session` ready to try again. Without the
+/// restart the second attempt would fail on its own state machine (`OutOfOrder`), not on
+/// the network.
+#[tokio::test]
+async fn a_transport_failure_leaves_the_session_restartable() {
+    let harness = start().await;
+    harness.store.open_for_pairing(
+        harness.cem_node,
+        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
+    );
+    let paired = rm_client(&harness.base_url)
+        .run(
+            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
+            Timestamp::now(),
+        )
+        .await
+        .expect("the pairing must complete");
+    let mut session = Session::new(
+        &paired.pairing.details.initiate_session_url,
+        &paired.policy(),
+        paired.pairing.local,
+        paired.pairing.remote.id,
+        TokenStore::new(paired.pairing.details.access_token.clone()),
+    )
+    .expect("a session client");
+
+    // The endpoint goes away.
+    let _ = harness.shutdown.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    for attempt in 1..=2 {
+        let error = session.initiate(Timestamp::now()).await.unwrap_err();
+        assert!(
+            matches!(error, s2_kit::connect::client::Error::Transport { .. }),
+            "attempt {attempt}: {error}"
+        );
+    }
+    assert_eq!(
+        session.tokens().len(),
+        1,
+        "a transport failure costs no token"
+    );
+}
+
+/// FR-017: the fifteen-second pairing budget is read from the clock at each step, not
+/// from the `now` the attempt started with.
+#[tokio::test]
+async fn the_pairing_budget_is_read_from_the_clock_at_each_step() {
+    let harness = start().await;
+    harness.store.open_for_pairing(
+        harness.cem_node,
+        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
+    );
+    // Sixteen seconds pass between starting the attempt and its next step.
+    let started = Timestamp::now();
+    let error = rm_client(&harness.base_url)
+        .with_clock(|| {
+            Timestamp::now()
+                .checked_add(s2_kit::types::Duration::from_secs(16))
+                .unwrap()
+        })
+        .run(
+            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
+            started,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            s2_kit::connect::client::Error::Protocol(ConnectError::Expired { .. })
+        ),
+        "{error}"
+    );
+    let _ = harness.shutdown.send(());
+}
+
 /// Pair, initiate, connect, and speak S2 — the whole of S2 Connect in one test.
 ///
 /// A token nothing ever checks proves nothing, so this is the step that says the

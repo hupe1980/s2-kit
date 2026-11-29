@@ -53,13 +53,40 @@ pub async fn serve<F>(
 where
     F: core::future::Future<Output = ()> + Send + 'static,
 {
+    serve_with(listener, config, router, shutdown, Limits::DEFAULT).await
+}
+
+/// [`serve`]'s bounds, a parameter so the tests need not open 257 sockets.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    connections: usize,
+    handshake: core::time::Duration,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        connections: MAX_CONNECTIONS,
+        handshake: HANDSHAKE_TIMEOUT,
+    };
+}
+
+async fn serve_with<F>(
+    listener: TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    router: axum::Router,
+    shutdown: F,
+    limits: Limits,
+) -> Result<(), Error>
+where
+    F: core::future::Future<Output = ()> + Send + 'static,
+{
     let mut config = Arc::unwrap_or_clone(config);
     // Both, in preference order. A client that offers neither gets a plain HTTP/1.1
     // connection, which still works.
     config.alpn_protocols = alloc::vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
     let mut shutdown = Box::pin(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
@@ -76,7 +103,7 @@ where
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(Ok(stream)) =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await
             else {
                 // A failed or stalled handshake is a port scan or a wrong pin; not an
                 // event.
@@ -102,10 +129,67 @@ where
             builder
                 .http1()
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(HANDSHAKE_TIMEOUT);
+                .header_read_timeout(limits.handshake);
             let _ = builder
                 .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    /// Whether the server closes `stream` within `within`.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, within: Duration) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            tokio::time::timeout(within, stream.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    /// FR-015: a client that says nothing loses its slot after the handshake timeout, and a
+    /// connection over the cap is closed on accept.
+    #[tokio::test]
+    async fn stalled_and_surplus_connections_are_closed() {
+        let identity =
+            crate::connect::tls::SelfSignedEndpoint::generate(["localhost".into()]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = Limits {
+            connections: 1,
+            handshake: Duration::from_millis(300),
+        };
+        tokio::spawn(serve_with(
+            listener,
+            identity.server_config().unwrap(),
+            axum::Router::new(),
+            core::future::pending(),
+            limits,
+        ));
+
+        let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut surplus = tokio::net::TcpStream::connect(address).await.unwrap();
+        assert!(
+            closed_within(&mut surplus, Duration::from_millis(200)).await,
+            "over the cap: closed on accept"
+        );
+        assert!(
+            !closed_within(&mut stalled, Duration::from_millis(100)).await,
+            "inside the timeout: still open"
+        );
+        assert!(
+            closed_within(&mut stalled, Duration::from_millis(500)).await,
+            "silent past the handshake timeout: closed"
+        );
+
+        // Its slot is free again.
+        let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+        assert!(!closed_within(&mut next, Duration::from_millis(100)).await);
     }
 }

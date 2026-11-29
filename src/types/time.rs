@@ -1,21 +1,14 @@
 //! [`Timestamp`] and [`Duration`] — the two time types on the S2 wire.
 //!
 //! S2 writes instants as RFC 3339 date-times (`S2J` `format: date-time`) and spans as
-//! whole milliseconds (`S2J schemas/Duration`: "Duration in milliseconds", minimum 0).
-//! Both are modelled here rather than borrowed from a time crate, for three reasons
-//!:
+//! whole milliseconds (`S2J schemas/Duration`, minimum 0). Both are modelled here rather
+//! than borrowed from a time crate: the core is `no_std + alloc`, the wire needs no calendar
+//! or time zone, and a consumer should not have to keep a third-party major version in step
+//! with this crate to call it.
 //!
-//! * a consumer should not have to name a third-party crate in its own manifest, and
-//!   keep its major version in step, to call this one — the complaint `hems` filed
-//!   against `s2energy`, whose public API is full of `chrono::DateTime<Utc>`;
-//! * the core is `no_std + alloc`, and a two-hundred-line parser is smaller than any
-//!   time crate;
-//! * the wire has exactly two shapes, and neither needs a calendar, a time zone
-//!   database or leap-second tables.
-//!
-//! Conversions to and from [`jiff`](crate::types::time), `time` and `chrono` live behind
-//! the features of those names, and each crate is re-exported so a caller can always
-//! name the same version this crate was built against.
+//! The `jiff` and `time` features add conversions, and re-export the crate so a caller names
+//! the same version. A conversion that cannot hold its input fails with [`TimeOutOfRange`];
+//! none returns a different value.
 
 use core::fmt;
 use core::str::FromStr;
@@ -617,20 +610,98 @@ const fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(feature = "jiff")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jiff")))]
 mod jiff_conv {
-    use super::{TimeOutOfRange, Timestamp};
+    use super::{Duration, TimeOutOfRange, Timestamp};
 
-    impl From<Timestamp> for jiff::Timestamp {
-        fn from(t: Timestamp) -> Self {
-            #[allow(clippy::cast_possible_wrap)]
-            Self::new(t.unix_secs(), t.subsec_nanos() as i32).unwrap_or(Self::UNIX_EPOCH)
+    const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+    /// Fails outside `jiff`'s range, the years −9999 to 9999.
+    impl TryFrom<Timestamp> for jiff::Timestamp {
+        type Error = TimeOutOfRange;
+        fn try_from(t: Timestamp) -> Result<Self, Self::Error> {
+            let nanos = i128::from(t.unix_secs()) * NANOS_PER_SEC + i128::from(t.subsec_nanos());
+            Self::from_nanosecond(nanos).map_err(|_| TimeOutOfRange)
         }
     }
 
-    impl TryFrom<jiff::Timestamp> for Timestamp {
+    /// Exact: every `jiff` instant fits.
+    impl From<jiff::Timestamp> for Timestamp {
+        fn from(t: jiff::Timestamp) -> Self {
+            // `jiff` gives a negative sub-second part before 1970; ours is never negative.
+            let nanos = t.as_nanosecond();
+            let secs = i64::try_from(nanos.div_euclid(NANOS_PER_SEC)).unwrap_or(i64::MIN);
+            let subsec = u32::try_from(nanos.rem_euclid(NANOS_PER_SEC)).unwrap_or(0);
+            Self::from_unix(secs, subsec)
+        }
+    }
+
+    impl From<Duration> for jiff::SignedDuration {
+        fn from(d: Duration) -> Self {
+            // `u64::MAX` ms is about 1.8 × 10^16 s, far inside `i64` seconds.
+            Self::from_millis_i128(i128::from(d.as_millis()))
+        }
+    }
+
+    /// Fails when negative or longer than [`Duration::MAX`]; truncates to whole
+    /// milliseconds, as the `core::time::Duration` conversion does.
+    impl TryFrom<jiff::SignedDuration> for Duration {
         type Error = TimeOutOfRange;
-        fn try_from(t: jiff::Timestamp) -> Result<Self, Self::Error> {
-            let nanos = u32::try_from(t.subsec_nanosecond()).map_err(|_| TimeOutOfRange)?;
-            Ok(Self::from_unix(t.as_second(), nanos))
+        fn try_from(d: jiff::SignedDuration) -> Result<Self, Self::Error> {
+            if d.is_negative() {
+                return Err(TimeOutOfRange);
+            }
+            u64::try_from(d.as_millis())
+                .map(Self::from_millis)
+                .map_err(|_| TimeOutOfRange)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn out_of_range_is_refused_not_mapped_to_the_epoch() {
+            let far = Timestamp::from_unix(i64::MAX, 0);
+            assert_eq!(jiff::Timestamp::try_from(far), Err(TimeOutOfRange));
+            let year_10000 = Timestamp::from_unix(253_402_300_800, 0);
+            assert_eq!(jiff::Timestamp::try_from(year_10000), Err(TimeOutOfRange));
+        }
+
+        #[test]
+        fn fractional_instants_before_1970_are_exact() {
+            let j: jiff::Timestamp = "1969-12-31T23:59:59.5Z".parse().unwrap();
+            let t = Timestamp::from(j);
+            assert_eq!((t.unix_secs(), t.subsec_nanos()), (-1, 500_000_000));
+            assert_eq!(jiff::Timestamp::try_from(t), Ok(j));
+        }
+
+        #[test]
+        fn jiff_extremes_round_trip() {
+            for j in [
+                jiff::Timestamp::MIN,
+                jiff::Timestamp::MAX,
+                jiff::Timestamp::UNIX_EPOCH,
+            ] {
+                assert_eq!(jiff::Timestamp::try_from(Timestamp::from(j)), Ok(j));
+            }
+        }
+
+        #[test]
+        fn durations_are_unsigned_whole_milliseconds() {
+            assert_eq!(
+                Duration::try_from(jiff::SignedDuration::from_millis(-1)),
+                Err(TimeOutOfRange)
+            );
+            assert_eq!(
+                Duration::try_from(jiff::SignedDuration::from_micros(1_500)),
+                Ok(Duration::from_millis(1))
+            );
+            let max = jiff::SignedDuration::from(Duration::MAX);
+            assert_eq!(Duration::try_from(max), Ok(Duration::MAX));
+            assert_eq!(
+                Duration::try_from(jiff::SignedDuration::MAX),
+                Err(TimeOutOfRange)
+            );
         }
     }
 }
@@ -651,25 +722,6 @@ mod time_conv {
     impl From<time::OffsetDateTime> for Timestamp {
         fn from(t: time::OffsetDateTime) -> Self {
             Self::from_unix(t.unix_timestamp(), t.nanosecond())
-        }
-    }
-}
-
-#[cfg(feature = "chrono")]
-#[cfg_attr(docsrs, doc(cfg(feature = "chrono")))]
-mod chrono_conv {
-    use super::{TimeOutOfRange, Timestamp};
-
-    impl TryFrom<Timestamp> for chrono::DateTime<chrono::Utc> {
-        type Error = TimeOutOfRange;
-        fn try_from(t: Timestamp) -> Result<Self, Self::Error> {
-            Self::from_timestamp(t.unix_secs(), t.subsec_nanos()).ok_or(TimeOutOfRange)
-        }
-    }
-
-    impl From<chrono::DateTime<chrono::Utc>> for Timestamp {
-        fn from(t: chrono::DateTime<chrono::Utc>) -> Self {
-            Self::from_unix(t.timestamp(), t.timestamp_subsec_nanos().min(999_999_999))
         }
     }
 }

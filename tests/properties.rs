@@ -477,3 +477,72 @@ proptest! {
         }
     }
 }
+
+/// A decimal as (negative, significant digits, exponent of the last digit), with no
+/// leading or trailing zeros, so that two spellings of one value compare equal.
+fn normalized(text: &str) -> (bool, String, i64) {
+    let (negative, text) = text.strip_prefix('-').map_or((false, text), |t| (true, t));
+    let (mantissa, exponent) = text
+        .split_once(['e', 'E'])
+        .map_or((text, 0), |(m, e)| (m, e.parse::<i64>().unwrap()));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{whole}{fraction}");
+    let mut exponent = exponent - i64::try_from(fraction.len()).unwrap();
+    while digits.ends_with('0') {
+        digits.pop();
+        exponent += 1;
+    }
+    let digits = digits.trim_start_matches('0').to_owned();
+    if digits.is_empty() {
+        return (false, "0".to_owned(), 0);
+    }
+    (negative, digits, exponent)
+}
+
+/// The `present_fill_level` an encoded `FRBC.StorageStatus` carries, as written.
+fn fill_level_text(encoded: &str) -> &str {
+    let start =
+        encoded.find(r#""present_fill_level":"#).unwrap() + r#""present_fill_level":"#.len();
+    let rest = &encoded[start..];
+    &rest[..rest.find([',', '}']).unwrap()]
+}
+
+fn storage_status(number: &str) -> String {
+    format!(
+        r#"{{"message_type":"FRBC.StorageStatus","message_id":"m1","present_fill_level":{number}}}"#
+    )
+}
+
+#[test]
+fn numbers_a_decimal_power_comes_back_as_written() {
+    for written in ["1234.5", "0.1", "-7.25", "230000.0", "0.000125"] {
+        let encoded = encode(&decode(&storage_status(written)).unwrap());
+        assert_eq!(
+            normalized(fill_level_text(&encoded)),
+            normalized(written),
+            "{written}"
+        );
+    }
+    // Equal in value, not in text.
+    assert_eq!(
+        fill_level_text(&encode(&decode(&storage_status("1234")).unwrap())),
+        "1234.0"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+    /// SR-003: every decimal of at most 15 significant digits survives decode and encode
+    /// equal in value. Sixteen digits would not: two of them can share an `f64`.
+    #[test]
+    fn numbers_up_to_fifteen_significant_digits_survive_a_round_trip(
+        negative in any::<bool>(),
+        mantissa in 1u64..1_000_000_000_000_000,
+        exponent in -20i32..=20,
+    ) {
+        let written = format!("{}{mantissa}e{exponent}", if negative { "-" } else { "" });
+        let encoded = encode(&decode(&storage_status(&written)).unwrap());
+        prop_assert_eq!(normalized(fill_level_text(&encoded)), normalized(&written));
+    }
+}

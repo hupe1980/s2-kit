@@ -1,8 +1,8 @@
 [package]
 name         = "s2-kit"
-version      = "0.4.0"
+version      = "0.5.0"
 edition      = "2024"
-rust-version = "1.94"
+rust-version = "1.88"
 authors      = ["hupe1980"]
 license      = "MIT OR Apache-2.0"
 description  = "The S2 energy flexibility standard (EN 50491-12-2) in Rust: the S2 JSON data model, a semantic validator, sans-IO Resource Manager and Customer Energy Manager session engines, and S2 Connect"
@@ -25,10 +25,9 @@ std = ["serde/std", "serde_json/std", "thiserror/std", "bon/std", "uuid?/std", "
 # Identifier generation (UUIDv4 / UUIDv7). Without it the application supplies every id.
 uuid = ["dep:uuid"]
 
-# Timestamp conversions to and from the common time crates.
+# `Timestamp` and `Duration` conversions, each crate re-exported.
 jiff = ["dep:jiff"]
 time = ["dep:time"]
-chrono = ["dep:chrono"]
 
 # Derive JSON Schema from the Rust types, for the structural-equivalence check.
 schemars = ["dep:schemars", "std"]
@@ -63,17 +62,18 @@ cli = ["std", "testing", "dep:clap", "dep:anyhow"]
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
 # `float_roundtrip` is not a default and this crate needs it: the fast parser does not
-# round-trip an S2 fill rate (D16).
+# round-trip an S2 fill rate (D16). Decoding must not depend on `arbitrary_precision`, which
+# another crate may unify in (D61); CI tests both.
 serde_json = { version = "1.0.151", default-features = false, features = ["alloc", "float_roundtrip"] }
 thiserror = { version = "2.0.20", default-features = false }
 bon = { version = "3.10.1", default-features = false, features = ["alloc"] }
 
+# 1.27 needs Rust 1.89; the MSRV-aware resolver keeps the lockfile on 1.26.
 uuid = { version = "1.26.1", default-features = false, features = ["v4", "v7", "serde"], optional = true }
 rand = { version = "0.10.2", optional = true }
 
-jiff = { version = "0.2.37", default-features = false, features = ["alloc"], optional = true }
+jiff = { version = "1.0.3", default-features = false, features = ["alloc"], optional = true }
 time = { version = "0.3.55", default-features = false, optional = true }
-chrono = { version = "0.4.45", default-features = false, optional = true }
 
 schemars = { version = "1.2.2", optional = true }
 

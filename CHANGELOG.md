@@ -8,6 +8,43 @@ identifiers (`S2-FRBC-004`) and the `D`, `R`, `E` and `I` numbers cited from the
 their meaning, and a change to what a rule means gets a new identifier rather than a new
 definition.
 
+## [0.6.0] — 2026-11-29
+
+Breaking. A lean message model, and values a converter can use directly.
+
+### Breaking
+
+- **S2 Connect's protocol is behind a new `connect` feature.** `s2_kit::connect` and
+  `hmac`, `sha2`, `subtle`, `base64`, `zeroize` are compiled only with `connect`, which
+  `tokio`, `connect-client`, `connect-server` and `discovery` imply. A build that used
+  `connect::proto` without one of them adds `features = ["connect"]`. With
+  `default-features = false` the crate now depends on `serde`, `serde_json`, `bon` and
+  `thiserror` only.
+- `model::Explanation::electric_power` returns the total over all phases. **⚠️ It returned
+  the first electric value**, which for a per-phase resource is L1 alone, a third of the
+  power.
+
+### Added
+
+- `CommodityQuantity::per_phase(value)`: a phase's share. `3_PHASE_SYMMETRIC` is the total
+  over three phases, as the S2 structured documentation says; the schema leaves this out
+  (erratum E32).
+- `types::electric_total(values)` and `PowerMeasurement::electric_total()`: symmetric
+  alone, or L1–L3 summed; `None` for a set that mixes both, repeats a quantity, or has no
+  electric power.
+- `steps()` on `pebc::PowerEnvelope` and `ppbc::PowerSequence` (from a given start), and on
+  `PowerForecast`, `frbc::UsageForecast`, `frbc::FillLevelTargetProfile` and
+  `ddbc::AverageDemandRateForecast` (from their `start_time`): each element with its start
+  and end instant, as `types::Step`.
+- `value_for(quantity)` on `PowerMeasurement`, `PowerForecastElement` and
+  `ppbc::PowerSequenceElement`.
+- `Duration::saturating_add`.
+
+### Fixed
+
+- `total_duration` on `pebc::PowerEnvelope` and `ppbc::PowerSequence` left out an element
+  whose duration overflowed the sum. It saturates at `Duration::MAX` now.
+
 ## [0.5.0] — 2026-11-29
 
 Breaking. Fits the rest of the stack: Rust 1.88, `jiff` 1, numbers that survive feature
@@ -334,7 +371,8 @@ First release. Implements **S2 JSON v1.0.0** and **S2 Connect 1.0.0**.
   own published examples. The fixtures are kept verbatim and the findings asserted by
   name.
 
-[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/s2-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/s2-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/s2-kit/compare/v0.2.0...v0.3.0

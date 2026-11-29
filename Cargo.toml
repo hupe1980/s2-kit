@@ -1,6 +1,6 @@
 [package]
 name         = "s2-kit"
-version      = "0.5.0"
+version      = "0.6.0"
 edition      = "2024"
 rust-version = "1.88"
 authors      = ["hupe1980"]
@@ -32,16 +32,20 @@ time = ["dep:time"]
 # Derive JSON Schema from the Rust types, for the structural-equivalence check.
 schemars = ["dep:schemars", "std"]
 
+# S2 Connect's protocol: pairing, session initiation and tokens, as `no_std` state
+# machines. The drivers below imply it.
+connect = ["dep:hmac", "dep:sha2", "dep:subtle", "dep:base64", "dep:zeroize"]
+
 # Async drivers. TLS comes with them — S2 Connect requires `wss` — so `dep:rustls` is
 # activated here and not only by the `connect-*` features: `tls-ring` is `?`-gated and
 # reaches nothing otherwise (D52).
-tokio = ["std", "testing", "dep:tokio", "tokio-tungstenite/__rustls-tls", "dep:futures-util", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier"]
+tokio = ["std", "testing", "connect", "dep:tokio", "tokio-tungstenite/__rustls-tls", "dep:futures-util", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier"]
 
 # S2 Connect. `rustls` and the platform verifier arrive with `tokio`; these add the HTTPS
 # client and the HTTPS server the two APIs run over.
 connect-client = ["std", "tokio", "dep:reqwest", "dep:url"]
 connect-server = ["std", "tokio", "dep:axum", "dep:tower", "dep:http", "dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:if-addrs"]
-discovery = ["std", "dep:mdns-sd"]
+discovery = ["std", "connect", "dep:mdns-sd"]
 
 # The bundled TLS cryptography. Neither is required: an application that installs its own
 # `rustls` provider needs no provider feature at all. `ring` cross-compiles without cmake;
@@ -103,12 +107,12 @@ mdns-sd = { version = "0.21.3", optional = true }
 # The same-subnet check the LAN-only operations require; also what `mdns-sd` uses.
 if-addrs = { version = "0.15.0", optional = true }
 
-# The pairing challenge–response. All `no_std`-capable, so `connect::proto` is too.
-hmac = { version = "0.13.0", default-features = false }
-sha2 = { version = "0.11.0", default-features = false }
-subtle = { version = "2.6.1", default-features = false }
-base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
-zeroize = { version = "1.9.0", default-features = false, features = ["alloc", "derive"] }
+# `connect`: the pairing challenge–response. All `no_std`-capable, so `connect::proto` is too.
+hmac = { version = "0.13.0", default-features = false, optional = true }
+sha2 = { version = "0.11.0", default-features = false, optional = true }
+subtle = { version = "2.6.1", default-features = false, optional = true }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
+zeroize = { version = "1.9.0", default-features = false, features = ["alloc", "derive"], optional = true }
 
 tracing = { version = "0.1.44", default-features = false, optional = true }
 clap = { version = "4.6.0", features = ["derive"], optional = true }

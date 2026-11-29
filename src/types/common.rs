@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 
-use super::{Duration, Id, ProtocolVersion, Timestamp};
+use super::{Duration, Id, ProtocolVersion, Steps, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Enumerations
@@ -53,7 +53,10 @@ pub enum CommodityQuantity {
     /// Electric power in watts on phase 3. Three-phase devices only.
     #[serde(rename = "ELECTRIC.POWER.L3")]
     ElectricPowerL3,
-    /// Electric power in watts, shared equally across three phases.
+    /// Electric power in watts, the **total** over three phases that share it equally, so
+    /// each carries a third ([`per_phase`](Self::per_phase)). `docs structured-documentation/
+    /// CommodityQuantity`: "A value refers to the total power on the three phases." The
+    /// schema's own description leaves this out.
     #[serde(rename = "ELECTRIC.POWER.3_PHASE_SYMMETRIC")]
     ElectricPower3PhaseSymmetric,
     /// Gas flow rate in litres per second.
@@ -98,6 +101,26 @@ impl CommodityQuantity {
             self,
             Self::ElectricPowerL1 | Self::ElectricPowerL2 | Self::ElectricPowerL3
         )
+    }
+
+    /// The power on each phase this quantity covers: `value` for L1, L2 and L3, a third of
+    /// it for `3_PHASE_SYMMETRIC`, `None` for anything that is not electric power.
+    ///
+    /// ```
+    /// use s2_kit::types::CommodityQuantity;
+    ///
+    /// let q = CommodityQuantity::ElectricPower3PhaseSymmetric;
+    /// assert_eq!(q.per_phase(11_100.0), Some(3_700.0));
+    /// assert_eq!(CommodityQuantity::ElectricPowerL2.per_phase(2_000.0), Some(2_000.0));
+    /// assert_eq!(CommodityQuantity::HeatThermalPower.per_phase(2_000.0), None);
+    /// ```
+    #[must_use]
+    pub const fn per_phase(self, value: f64) -> Option<f64> {
+        match self {
+            Self::ElectricPowerL1 | Self::ElectricPowerL2 | Self::ElectricPowerL3 => Some(value),
+            Self::ElectricPower3PhaseSymmetric => Some(value / 3.0),
+            _ => None,
+        }
     }
 
     /// Whether this quantity is a power at all.
@@ -153,6 +176,45 @@ impl CommodityQuantity {
             Self::HeatThermalPower => "HEAT.THERMAL_POWER",
             Self::OilFlowRate => "OIL.FLOW_RATE",
         }
+    }
+}
+
+/// The total electric power of a set of values, over all phases.
+///
+/// `3_PHASE_SYMMETRIC` is already a total ([`CommodityQuantity::ElectricPower3PhaseSymmetric`]);
+/// L1, L2 and L3 are summed, counting only those present. Quantities that are not
+/// electric power are ignored. `None` when there is no electric value, when a quantity
+/// repeats, or when the symmetric total and a phase are both present: the standard does
+/// not say which wins, and adding them counts the load twice.
+///
+/// ```
+/// use s2_kit::types::{CommodityQuantity::*, electric_total};
+///
+/// assert_eq!(electric_total([(ElectricPowerL1, 1_000.0), (ElectricPowerL2, 2_000.0), (ElectricPowerL3, 3_000.0)]), Some(6_000.0));
+/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 11_000.0)]), Some(11_000.0));
+/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 3_000.0), (ElectricPowerL1, 1_000.0)]), None);
+/// ```
+pub fn electric_total<I>(values: I) -> Option<f64>
+where
+    I: IntoIterator<Item = (CommodityQuantity, f64)>,
+{
+    let (mut symmetric, mut l1, mut l2, mut l3) = (None, None, None, None);
+    for (quantity, value) in values {
+        let slot = match quantity {
+            CommodityQuantity::ElectricPower3PhaseSymmetric => &mut symmetric,
+            CommodityQuantity::ElectricPowerL1 => &mut l1,
+            CommodityQuantity::ElectricPowerL2 => &mut l2,
+            CommodityQuantity::ElectricPowerL3 => &mut l3,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    match (symmetric, l1, l2, l3) {
+        (Some(total), None, None, None) => Some(total),
+        (Some(_), ..) | (None, None, None, None) => None,
+        (None, a, b, c) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0) + c.unwrap_or(0.0)),
     }
 }
 
@@ -849,6 +911,16 @@ pub struct PowerForecastElement {
     pub power_values: Vec<PowerForecastValue>,
 }
 
+impl PowerForecastElement {
+    /// The forecast for one quantity, if this slice carries one.
+    #[must_use]
+    pub fn value_for(&self, quantity: CommodityQuantity) -> Option<&PowerForecastValue> {
+        self.power_values
+            .iter()
+            .find(|v| v.commodity_quantity == quantity)
+    }
+}
+
 /// What a resource does with one commodity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1099,6 +1171,23 @@ pub struct PowerMeasurement {
     pub values: Vec<PowerValue>,
 }
 
+impl PowerMeasurement {
+    /// The measured value of one quantity, if the measurement carries it.
+    #[must_use]
+    pub fn value_for(&self, quantity: CommodityQuantity) -> Option<f64> {
+        self.values
+            .iter()
+            .find(|v| v.commodity_quantity == quantity)
+            .map(|v| v.value)
+    }
+
+    /// The total electric power measured, over all phases: see [`electric_total`].
+    #[must_use]
+    pub fn electric_total(&self) -> Option<f64> {
+        electric_total(self.values.iter().map(|v| (v.commodity_quantity, v.value)))
+    }
+}
+
 /// What a resource expects to consume or produce over a period.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[serde(deny_unknown_fields)]
@@ -1110,6 +1199,14 @@ pub struct PowerForecast {
     pub start_time: Timestamp,
     /// The slices, in chronological order.
     pub elements: Vec<PowerForecastElement>,
+}
+
+impl PowerForecast {
+    /// The slices, each with the instant it starts and ends, from `start_time`.
+    #[must_use]
+    pub fn steps(&self) -> Steps<'_, PowerForecastElement> {
+        Steps::new(self.start_time, &self.elements)
+    }
 }
 
 /// Withdraws an object the sender published earlier.
@@ -1128,6 +1225,112 @@ pub struct RevokeObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_phase_symmetric_is_a_total() {
+        use CommodityQuantity::*;
+        // docs `learn/examples/ev`: an 11 kW charger, measured at 10 963 W under
+        // `3_PHASE_SYMMETRIC`. 11 kW is 3 × 230 V × 16 A: the total, not each phase.
+        assert_eq!(
+            electric_total([(ElectricPower3PhaseSymmetric, 10_963.0)]),
+            Some(10_963.0)
+        );
+        assert_eq!(
+            ElectricPower3PhaseSymmetric.per_phase(11_040.0),
+            Some(3_680.0)
+        );
+        for q in [ElectricPowerL1, ElectricPowerL2, ElectricPowerL3] {
+            assert_eq!(q.per_phase(2_000.0), Some(2_000.0));
+        }
+        assert_eq!(HeatThermalPower.per_phase(2_000.0), None);
+        assert_eq!(HeatTemperature.per_phase(60.0), None);
+    }
+
+    #[test]
+    fn the_electric_total_refuses_what_it_cannot_add() {
+        use CommodityQuantity::*;
+        let l = |a, b, c| {
+            [
+                (ElectricPowerL1, a),
+                (ElectricPowerL2, b),
+                (ElectricPowerL3, c),
+            ]
+        };
+        assert_eq!(electric_total(l(1_000.0, 2_000.0, 3_000.0)), Some(6_000.0));
+        // What was reported is summed: a two-phase reading is not invented a third phase.
+        assert_eq!(
+            electric_total([(ElectricPowerL1, 1_000.0), (ElectricPowerL3, 500.0)]),
+            Some(1_500.0)
+        );
+        // Not electric power: ignored.
+        assert_eq!(
+            electric_total([(ElectricPowerL1, 1_000.0), (HeatThermalPower, 9.0)]),
+            Some(1_000.0)
+        );
+        // Mixed, repeated, absent: no answer.
+        assert_eq!(
+            electric_total([
+                (ElectricPower3PhaseSymmetric, 3_000.0),
+                (ElectricPowerL1, 1_000.0)
+            ]),
+            None
+        );
+        assert_eq!(
+            electric_total([(ElectricPowerL1, 1_000.0), (ElectricPowerL1, 1_000.0)]),
+            None
+        );
+        assert_eq!(electric_total([(HeatThermalPower, 9.0)]), None);
+        assert_eq!(electric_total([]), None);
+    }
+
+    #[test]
+    fn a_measurement_answers_by_quantity() {
+        use CommodityQuantity::*;
+        let m = PowerMeasurement {
+            message_id: Id::new_const("m1"),
+            measurement_timestamp: Timestamp::UNIX_EPOCH,
+            values: alloc::vec![
+                PowerValue::new(ElectricPowerL1, 1_000.0),
+                PowerValue::new(ElectricPowerL2, 2_000.0)
+            ],
+        };
+        assert_eq!(m.value_for(ElectricPowerL2), Some(2_000.0));
+        assert_eq!(m.value_for(ElectricPowerL3), None);
+        assert_eq!(m.electric_total(), Some(3_000.0));
+    }
+
+    #[test]
+    fn a_forecast_walks_from_its_own_start() {
+        let start = Timestamp::from_unix(1_000, 0);
+        let element = |secs| PowerForecastElement {
+            duration: Duration::from_secs(secs),
+            power_values: alloc::vec![PowerForecastValue::expected(
+                1.0,
+                CommodityQuantity::ElectricPowerL1
+            )],
+        };
+        let f = PowerForecast {
+            message_id: Id::new_const("m1"),
+            start_time: start,
+            elements: alloc::vec![element(60), element(30)],
+        };
+        let steps: alloc::vec::Vec<_> = f
+            .steps()
+            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
+            .collect();
+        assert_eq!(steps, [(1_000, 1_060), (1_060, 1_090)]);
+        let first = f.elements.first().expect("an element");
+        assert!(
+            first
+                .value_for(CommodityQuantity::ElectricPowerL1)
+                .is_some()
+        );
+        assert!(
+            first
+                .value_for(CommodityQuantity::ElectricPowerL2)
+                .is_none()
+        );
+    }
 
     #[test]
     fn control_type_wire_spellings_are_the_standards_own() {

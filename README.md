@@ -131,6 +131,11 @@ id is 2161b5a9-…; instruction_id must be the instruction's own id
 `SessionSet` tells an event loop when to wake next, and for whom. Each session counts
 refusals, nacks, ack timeouts and the *slowest* acknowledgement.
 
+**📏 Values a converter can use as they are.** `steps(start)` walks a power envelope, a
+power sequence or a forecast with each element's start and end instant. `value_for` looks a
+quantity up. `electric_total` adds up the phases: `3_PHASE_SYMMETRIC` is already the total,
+and a set that mixes it with L1–L3 has no total.
+
 **🤝 S2 Connect end to end.** DNS-SD discovery, API version discovery, the challenge–response
 bound to the server's certificate, rate limit and mandatory delay in the state machine, a
 fresh access token per pairing, two-phase token rotation, long-polling for a Resource
@@ -152,8 +157,8 @@ types → codec → validate → model → session
 connect::proto ──────────────────────────▶ connect::{client, server, discovery}
 ```
 
-**🔬 `no_std + alloc`.** The core, cryptography included, builds for `wasm32-unknown-unknown`
-and `thumbv7em-none-eabihf`, and its unit tests run without `std`.
+**🔬 `no_std + alloc`.** The core, and S2 Connect's protocol with its cryptography, builds for
+`wasm32-unknown-unknown` and `thumbv7em-none-eabihf`, and its unit tests run without `std`.
 
 **⚖️ Representable is not valid.** A proxy must carry a message it would refuse to send, so
 the types accept what the schema accepts, the validator judges, and the builders refuse.
@@ -176,6 +181,7 @@ two specifications spell the same version `v1.0.0` and `1.0.0`.
 |---|---|
 | `std` *(default)* | The standard library. Without it the crate is `no_std + alloc`. |
 | `uuid` *(default)* | `Id::generate()` and friends. |
+| `connect` | S2 Connect's protocol as `no_std` state machines: pairing, session initiation, tokens. Implied by the drivers below. |
 | `tokio` | `io::Driver`, which pumps a session over any text transport, and a `wss://` WebSocket. Carries `rustls` and the OS trust store. |
 | `connect-client` | Pairing and session initiation over `reqwest`/`rustls`, with leaf-fingerprint capture and CA pinning. |
 | `connect-server` | An `axum` router for both APIs and the authorised WebSocket, TLS serving, and a self-signed CA helper. |
@@ -188,8 +194,9 @@ two specifications spell the same version `v1.0.0` and `1.0.0`.
 | `schemars` | `JsonSchema` for this crate's own types. |
 | `cli` | The `s2-kit` command-line tool. |
 
-A plain `s2-kit` dependency links no TLS at all: the provider features apply only with
-`tokio` or a `connect-*` feature.
+A plain `s2-kit` dependency links no TLS: the provider features apply only with `tokio` or a
+`connect-*` feature. With `default-features = false` the crate depends on `serde`,
+`serde_json`, `bon` and `thiserror`, and nothing else.
 
 ## 🖥️ Command-line tool
 

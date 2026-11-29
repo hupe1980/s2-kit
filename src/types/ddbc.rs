@@ -18,7 +18,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Commodity, PowerRange, Timer, Transition};
-use super::{Duration, Id, NumberRange, Timestamp};
+use super::{Duration, Id, NumberRange, Steps, Timestamp};
 
 /// One state of an actuator's state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
@@ -240,6 +240,14 @@ pub struct AverageDemandRateForecast {
     pub start_time: Timestamp,
     /// The slices, in chronological order.
     pub elements: Vec<AverageDemandRateForecastElement>,
+}
+
+impl AverageDemandRateForecast {
+    /// The slices, each with the instant it starts and ends, from `start_time`.
+    #[must_use]
+    pub fn steps(&self) -> Steps<'_, AverageDemandRateForecastElement> {
+        Steps::new(self.start_time, &self.elements)
+    }
 }
 
 /// The CEM asking an actuator to change mode.

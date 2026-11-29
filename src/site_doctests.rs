@@ -79,6 +79,34 @@ struct site_content_docs_getting_started_md_0;
 #[allow(non_snake_case, dead_code)]
 struct site_content_docs_getting_started_md_1;
 
+/// From [`site/content/docs/getting-started.md`], block 2.
+///
+/// ```
+/// use s2_kit::prelude::*;
+/// use s2_kit::types::electric_total;
+///
+/// // An instruction's envelope, placed in time from its execution time.
+/// # let instruction: pebc::Instruction = serde_json::from_str(r#"{"message_id":"m1","id":"i1",
+/// #   "execution_time":"2026-12-01T11:00:00Z","abnormal_condition":false,"power_constraints_id":"pc1",
+/// #   "power_envelopes":[{"id":"pe1","commodity_quantity":"ELECTRIC.POWER.3_PHASE_SYMMETRIC",
+/// #   "power_envelope_elements":[{"duration":1800000,"upper_limit":0,"lower_limit":-4000}]}]}"#)?;
+/// let quantity = CommodityQuantity::ElectricPower3PhaseSymmetric;
+/// let envelope = instruction.envelope_for(quantity).expect("an envelope");
+/// for step in envelope.steps(instruction.execution_time) {
+///     println!("{} – {}: at least {} W", step.start, step.end, step.element.lower_limit);
+/// }
+///
+/// // `3_PHASE_SYMMETRIC` is the total over three phases; L1–L3 are summed.
+/// assert_eq!(quantity.per_phase(-4_200.0), Some(-1_400.0));
+/// assert_eq!(
+///     electric_total([(CommodityQuantity::ElectricPowerL1, 1_000.0), (CommodityQuantity::ElectricPowerL2, 2_000.0)]),
+///     Some(3_000.0),
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(non_snake_case, dead_code)]
+struct site_content_docs_getting_started_md_2;
+
 /// From [`site/content/docs/sessions.md`], block 0.
 ///
 /// ```

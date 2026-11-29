@@ -18,6 +18,9 @@ that secret becomes a WebSocket.
                     finalizePairing
 ```
 
+The protocol is `connect::proto`: pure state machines, `no_std`, behind the `connect`
+feature. `connect-client` and `connect-server` drive it over HTTPS and imply it.
+
 ## URLs carry no version; the index does
 
 Every URL one endpoint gives another — a DNS-SD `pairingUrl`, a typed URL, the

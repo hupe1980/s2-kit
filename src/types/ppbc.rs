@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 
-use super::common::PowerForecastValue;
-use super::{Duration, Id, Timestamp};
+use super::common::{CommodityQuantity, PowerForecastValue};
+use super::{Duration, Id, Steps, Timestamp};
 
 /// How far a container's chosen sequence has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,6 +60,16 @@ pub struct PowerSequenceElement {
     pub power_values: Vec<PowerForecastValue>,
 }
 
+impl PowerSequenceElement {
+    /// The power for one quantity, if this step carries one.
+    #[must_use]
+    pub fn value_for(&self, quantity: CommodityQuantity) -> Option<&PowerForecastValue> {
+        self.power_values
+            .iter()
+            .find(|v| v.commodity_quantity == quantity)
+    }
+}
+
 /// One way of performing the task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[serde(deny_unknown_fields)]
@@ -82,9 +92,16 @@ impl PowerSequence {
     /// How long the whole sequence takes.
     #[must_use]
     pub fn total_duration(&self) -> Duration {
-        self.elements.iter().fold(Duration::ZERO, |acc, e| {
-            acc.checked_add(e.duration).unwrap_or(acc)
-        })
+        self.elements
+            .iter()
+            .fold(Duration::ZERO, |acc, e| acc.saturating_add(e.duration))
+    }
+
+    /// The steps, each with the instant it starts and ends, the first at `start`: when
+    /// the sequence is started.
+    #[must_use]
+    pub fn steps(&self, start: Timestamp) -> Steps<'_, PowerSequenceElement> {
+        Steps::new(start, &self.elements)
     }
 }
 
@@ -243,7 +260,6 @@ pub struct EndInterruptionInstruction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::common::CommodityQuantity;
 
     fn sequence(id: &str, seconds: u64) -> PowerSequence {
         PowerSequence {
@@ -259,6 +275,24 @@ mod tests {
             max_pause_before: None,
             abnormal_condition_only: false,
         }
+    }
+
+    #[test]
+    fn a_sequence_walks_from_when_it_starts() {
+        let s = sequence("s1", 900);
+        let start = Timestamp::from_unix(3_600, 0);
+        let steps: alloc::vec::Vec<_> = s
+            .steps(start)
+            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
+            .collect();
+        assert_eq!(steps, [(3_600, 4_500)]);
+        let step = s.elements.first().expect("an element");
+        assert_eq!(
+            step.value_for(CommodityQuantity::ElectricPowerL1)
+                .map(|v| v.value_expected),
+            Some(2000.0)
+        );
+        assert!(step.value_for(CommodityQuantity::ElectricPowerL2).is_none());
     }
 
     #[test]

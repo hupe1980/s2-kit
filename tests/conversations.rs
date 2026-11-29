@@ -888,8 +888,7 @@ fn nothing_is_ever_sent_without_being_acknowledged() {
 fn a_closed_session_answers_nothing_at_all() {
     // A closed session has no transport, so anything it queues is something nobody will
     // read — and a peer that keeps sending after a close would otherwise grow the outbox
-    // of a session that can never drain it. `handle_message` has always refused; the
-    // frames that fail to *decode* used to be answered anyway.
+    // of a session that can never drain it. That includes frames that fail to *decode*.
     let mut c = Conversation::battery();
     c.open();
     c.pump();
@@ -923,10 +922,8 @@ fn nothing_crosses_before_the_two_sides_have_agreed_a_version() {
     // has a row before that one — `S2J messages/Handshake` — and a message sent in it is
     // a message whose *schema version* nobody has agreed on yet.
     //
-    // The state table used to be keyed by the active control type alone, so `Idle`,
-    // `Handshaking` and `Connected` were one row: an RM could put a `PowerMeasurement` on
-    // the wire before it had opened the session at all, and the check named after the
-    // state never looked at one.
+    // `Idle`, `Handshaking` and `Connected` are separate rows of the state table: an RM
+    // must not put a `PowerMeasurement` on the wire before the session is open.
     let mut rm =
         s2_kit::session::RmSession::new(RmConfig::default(), s2_kit::testing::battery_details());
     let now = at("2024-01-01T12:00:00Z");

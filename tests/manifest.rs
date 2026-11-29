@@ -149,3 +149,47 @@ fn tokio_tungstenite_brings_no_second_root_store() {
         "tokio-tungstenite should not carry a root store: {line}"
     );
 }
+
+#[test]
+fn the_message_model_needs_four_crates() {
+    let text = manifest();
+    let deps = sections(&text)
+        .remove("dependencies")
+        .expect("a [dependencies] section");
+    let required: Vec<&str> = deps
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#') && l.contains('='))
+        .filter(|l| !l.contains("optional = true"))
+        .filter_map(|l| l.split('=').next().map(str::trim))
+        .collect();
+
+    // `default-features = false` is the message model: types, codec, validator, sessions.
+    // Everything else, the pairing crypto included, is behind a feature.
+    assert_eq!(
+        required,
+        ["serde", "serde_json", "thiserror", "bon"],
+        "a non-optional dependency is compiled by every consumer"
+    );
+
+    let features = features(&text);
+    let connect = features.get("connect").expect("a `connect` feature");
+    for krate in ["hmac", "sha2", "subtle", "base64", "zeroize"] {
+        assert!(
+            connect.contains(&format!("dep:{krate}")),
+            "`connect` should bring `{krate}`: {connect:?}"
+        );
+        for (name, list) in &features {
+            assert!(
+                name == "connect" || !list.contains(&format!("dep:{krate}")),
+                "`{name}` enables `{krate}` directly; enable `connect` instead"
+            );
+        }
+    }
+    for driver in ["tokio", "connect-client", "connect-server", "discovery"] {
+        let list = features.get(driver).expect("a driver feature");
+        assert!(
+            list.iter().any(|e| e == "connect" || e == "tokio"),
+            "`{driver}` uses `connect::proto` and must imply `connect`: {list:?}"
+        );
+    }
+}

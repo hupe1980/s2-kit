@@ -18,7 +18,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 
 use super::common::{PowerRange, Timer, Transition};
-use super::{Duration, Id, NumberRange, Timestamp};
+use super::{Duration, Id, NumberRange, Steps, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Components
@@ -337,6 +337,14 @@ pub struct UsageForecast {
     pub elements: Vec<UsageForecastElement>,
 }
 
+impl UsageForecast {
+    /// The slices, each with the instant it starts and ends, from `start_time`.
+    #[must_use]
+    pub fn steps(&self) -> Steps<'_, UsageForecastElement> {
+        Steps::new(self.start_time, &self.elements)
+    }
+}
+
 /// Fill levels the CEM should aim for — an EV's departure charge, for instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[serde(deny_unknown_fields)]
@@ -348,6 +356,14 @@ pub struct FillLevelTargetProfile {
     pub start_time: Timestamp,
     /// The targets, in chronological order.
     pub elements: Vec<FillLevelTargetProfileElement>,
+}
+
+impl FillLevelTargetProfile {
+    /// The targets, each with the instant it starts and ends, from `start_time`.
+    #[must_use]
+    pub fn steps(&self) -> Steps<'_, FillLevelTargetProfileElement> {
+        Steps::new(self.start_time, &self.elements)
+    }
 }
 
 /// The CEM asking an actuator to change mode.

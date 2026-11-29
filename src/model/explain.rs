@@ -73,15 +73,11 @@ impl Explanation {
         self.unresolved.is_none() && self.blocked_by.is_empty() && !self.abnormal_only_misuse
     }
 
-    /// The electrical power the instruction implies, if it names one.
+    /// The total electric power the instruction implies, over all phases: see
+    /// [`electric_total`](crate::types::electric_total).
     #[must_use]
     pub fn electric_power(&self) -> Option<f64> {
-        self.power
-            .iter()
-            .find(|v| {
-                v.commodity_quantity.commodity() == crate::types::common::Commodity::Electricity
-            })
-            .map(|v| v.value)
+        crate::types::electric_total(self.power.iter().map(|v| (v.commodity_quantity, v.value)))
     }
 }
 
@@ -408,6 +404,66 @@ fn note_sequence(e: &mut Explanation, ctx: &Context<'_>, profile: Id, container:
 #[cfg(test)]
 mod tests {
     #[test]
+    fn electric_power_is_the_total_over_three_phases() {
+        use super::*;
+        use crate::types::common::{Commodity, NumberRange, PowerRange};
+        use crate::types::frbc;
+        use alloc::vec;
+
+        // The total over L1–L3, not the first electric value, which is a third of it.
+        let range = |q| PowerRange::new(0.0, 3000.0, q);
+        let system = frbc::SystemDescription {
+            message_id: Id::new_const("m1"),
+            valid_from: Timestamp::UNIX_EPOCH,
+            actuators: vec![frbc::ActuatorDescription {
+                id: Id::new_const("actuator1"),
+                diagnostic_label: None,
+                supported_commodities: vec![Commodity::Electricity],
+                operation_modes: vec![frbc::OperationMode {
+                    id: Id::new_const("om1"),
+                    diagnostic_label: None,
+                    elements: vec![frbc::OperationModeElement {
+                        fill_level_range: NumberRange::new(0.0, 100.0),
+                        fill_rate: NumberRange::new(0.0, 0.002),
+                        power_ranges: vec![
+                            range(CommodityQuantity::ElectricPowerL1),
+                            range(CommodityQuantity::ElectricPowerL2),
+                            range(CommodityQuantity::ElectricPowerL3),
+                        ],
+                        running_costs: None,
+                    }],
+                    abnormal_condition_only: false,
+                }],
+                transitions: vec![],
+                timers: vec![],
+            }],
+            storage: frbc::StorageDescription {
+                diagnostic_label: None,
+                fill_level_label: None,
+                provides_leakage_behaviour: false,
+                provides_fill_level_target_profile: false,
+                provides_usage_forecast: false,
+                fill_level_range: NumberRange::new(0.0, 100.0),
+            },
+        };
+        let ctx = Context {
+            frbc: Some(&system),
+            ..Context::empty()
+        };
+        let instruction = Message::from(frbc::Instruction {
+            message_id: Id::new_const("m2"),
+            id: Id::new_const("i1"),
+            actuator_id: Id::new_const("actuator1"),
+            operation_mode: Id::new_const("om1"),
+            operation_mode_factor: 0.5,
+            execution_time: Timestamp::UNIX_EPOCH,
+            abnormal_condition: false,
+        });
+        let explanation = explain(&instruction, &ctx).expect("an instruction");
+        assert_eq!(explanation.electric_power(), Some(4500.0));
+    }
+
+    #[test]
     fn an_instruction_that_did_not_resolve_is_not_actionable() {
         use super::*;
         use crate::model::ResolveError;
@@ -415,11 +471,9 @@ mod tests {
         use crate::types::frbc;
         use alloc::vec;
 
-        // `is_actionable` used to mean "nothing is blocking it", which is true of an
-        // instruction whose actuator nobody described — it has no transitions, so nothing
-        // can block it. An application that asked the question got `true` and an empty
-        // `power`, which is indistinguishable from an instruction that genuinely asks for
-        // zero watts.
+        // "Nothing is blocking it" is true of an instruction whose actuator nobody
+        // described: it has no transitions. Its empty `power` would read as zero watts, so
+        // it must not be actionable.
         let system = frbc::SystemDescription {
             message_id: Id::new_const("m1"),
             valid_from: Timestamp::UNIX_EPOCH,

@@ -76,6 +76,7 @@
 //! |---|---|
 //! | `std` *(default)* | The standard library. Without it the crate is `no_std + alloc`. |
 //! | `uuid` *(default)* | [`Id::generate`](types::Id::generate) and friends. |
+//! | `connect` | [`connect::proto`]: S2 Connect pairing, session initiation and tokens as `no_std` state machines. Brings `hmac`, `sha2`, `subtle`, `base64`, `zeroize`; implied by the drivers below. |
 //! | `tokio` | [`io::Driver`], which pumps a session over any text transport. |
 //! | `connect-client` | Pairing and session initiation, with leaf-fingerprint capture and CA pinning. |
 //! | `connect-server` | An `axum` router for both APIs and the authorised WebSocket, TLS serving, a self-signed CA helper. |
@@ -118,6 +119,8 @@ pub mod session;
 pub mod types;
 pub mod validate;
 
+#[cfg(feature = "connect")]
+#[cfg_attr(docsrs, doc(cfg(feature = "connect")))]
 pub mod connect;
 
 pub(crate) mod trace;

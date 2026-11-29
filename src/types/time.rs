@@ -82,6 +82,12 @@ impl Duration {
         }
     }
 
+    /// Sum, or [`MAX`](Self::MAX) on overflow.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self(self.0.saturating_add(other.0))
+    }
+
     /// Difference, or `None` when `other` is longer.
     #[must_use]
     pub const fn checked_sub(self, other: Self) -> Option<Self> {
@@ -725,6 +731,117 @@ mod time_conv {
         }
     }
 }
+
+/// One element of a timeline, placed in time: it runs from `start` until `end`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Step<'a, T> {
+    /// When the element starts.
+    pub start: Timestamp,
+    /// When it ends, and the next one starts.
+    pub end: Timestamp,
+    /// The element itself.
+    pub element: &'a T,
+}
+
+/// An element of a timeline: something that lasts a [`Duration`].
+///
+/// Sealed. It is what [`Steps`] walks: power envelopes and sequences, forecasts and
+/// fill-level targets.
+pub trait Timed: sealed::Sealed {
+    /// How long the element lasts.
+    fn duration(&self) -> Duration;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+macro_rules! timed {
+    ($($ty:path),* $(,)?) => {$(
+        impl sealed::Sealed for $ty {}
+        impl Timed for $ty {
+            fn duration(&self) -> Duration {
+                self.duration
+            }
+        }
+    )*};
+}
+
+timed!(
+    super::common::PowerForecastElement,
+    super::pebc::PowerEnvelopeElement,
+    super::ppbc::PowerSequenceElement,
+    super::frbc::UsageForecastElement,
+    super::frbc::FillLevelTargetProfileElement,
+    super::ddbc::AverageDemandRateForecastElement,
+);
+
+/// The elements of a timeline, in order, each with the instant it starts and ends.
+///
+/// Each element starts where the one before it ended. The iteration ends early only at an
+/// element whose end does not fit in a [`Timestamp`]: no step has a wrapped or clamped
+/// end. Within the schema's bounds (288 elements, years up to 9999) that cannot happen.
+///
+/// ```
+/// use s2_kit::types::{Duration, Timestamp, pebc::{PowerEnvelope, PowerEnvelopeElement}};
+///
+/// let envelope = PowerEnvelope::builder()
+///     .id("pe-1".parse()?)
+///     .commodity_quantity(s2_kit::types::CommodityQuantity::ElectricPower3PhaseSymmetric)
+///     .power_envelope_elements(vec![
+///         PowerEnvelopeElement::new(Duration::from_secs(1_800), -4_000.0, 0.0),
+///         PowerEnvelopeElement::new(Duration::from_secs(900), -10_000.0, 0.0),
+///     ])
+///     .build();
+/// let t = Timestamp::parse("2026-12-01T11:00:00Z")?;
+/// let steps: Vec<_> = envelope.steps(t).map(|s| (s.start.to_string(), s.end.to_string())).collect();
+/// assert_eq!(steps, [
+///     ("2026-12-01T11:00:00Z".into(), "2026-12-01T11:30:00Z".into()),
+///     ("2026-12-01T11:30:00Z".into(), "2026-12-01T11:45:00Z".into()),
+/// ]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct Steps<'a, T> {
+    next: Option<Timestamp>,
+    elements: core::slice::Iter<'a, T>,
+}
+
+impl<'a, T: Timed> Steps<'a, T> {
+    /// The elements, the first starting at `start`.
+    #[must_use]
+    pub fn new(start: Timestamp, elements: &'a [T]) -> Self {
+        Self {
+            next: Some(start),
+            elements: elements.iter(),
+        }
+    }
+}
+
+impl<'a, T: Timed> Iterator for Steps<'a, T> {
+    type Item = Step<'a, T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.next?;
+        let element = self.elements.next()?;
+        self.next = start.checked_add(element.duration());
+        let end = self.next?;
+        Some(Step {
+            start,
+            end,
+            element,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self.next {
+            Some(_) => (0, Some(self.elements.len())),
+            None => (0, Some(0)),
+        }
+    }
+}
+
+impl<T: Timed> core::iter::FusedIterator for Steps<'_, T> {}
 
 #[cfg(test)]
 mod tests {

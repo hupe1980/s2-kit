@@ -15,7 +15,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 
 use super::common::CommodityQuantity;
-use super::{Duration, Id, NumberRange, Timestamp};
+use super::{Duration, Id, NumberRange, Steps, Timestamp};
 
 /// Which end of an envelope a constraint or limit describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -99,9 +99,14 @@ impl PowerEnvelope {
     pub fn total_duration(&self) -> Duration {
         self.power_envelope_elements
             .iter()
-            .fold(Duration::ZERO, |acc, e| {
-                acc.checked_add(e.duration).unwrap_or(acc)
-            })
+            .fold(Duration::ZERO, |acc, e| acc.saturating_add(e.duration))
+    }
+
+    /// The steps, each with the instant it starts and ends, the first at `start`: an
+    /// [`Instruction`]'s `execution_time`.
+    #[must_use]
+    pub fn steps(&self, start: Timestamp) -> Steps<'_, PowerEnvelopeElement> {
+        Steps::new(start, &self.power_envelope_elements)
     }
 
     /// The step in force `offset` after the envelope's start.
@@ -219,6 +224,48 @@ impl Instruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn envelope(durations: &[u64]) -> PowerEnvelope {
+        PowerEnvelope {
+            id: Id::new_const("pe-1"),
+            commodity_quantity: CommodityQuantity::ElectricPowerL1,
+            power_envelope_elements: durations
+                .iter()
+                .map(|ms| PowerEnvelopeElement::new(Duration::from_millis(*ms), 0.0, 1.0))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn steps_follow_one_another_from_the_start() {
+        let t = Timestamp::from_unix(0, 0);
+        let e = envelope(&[1_800_000, 900_000]);
+        let steps: Vec<_> = e
+            .steps(t)
+            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
+            .collect();
+        assert_eq!(steps, [(0, 1_800), (1_800, 2_700)]);
+        assert_eq!(envelope(&[]).steps(t).count(), 0);
+    }
+
+    #[test]
+    fn a_step_whose_end_overflows_is_not_yielded() {
+        let late = Timestamp::from_unix(i64::MAX - 1, 0);
+        let e = envelope(&[3_600_000, 1_000]);
+        let mut steps = e.steps(late);
+        assert!(steps.next().is_none());
+        assert!(
+            steps.next().is_none(),
+            "fused: it does not resume with the next element"
+        );
+    }
+
+    #[test]
+    fn total_duration_saturates_instead_of_dropping_an_element() {
+        // An overflowing element must count, not vanish: 1 ms then u64::MAX ms is not 1 ms.
+        assert_eq!(envelope(&[1, u64::MAX]).total_duration(), Duration::MAX);
+        assert_eq!(envelope(&[u64::MAX, 1]).total_duration(), Duration::MAX);
+    }
 
     #[test]
     fn the_pv_example_from_the_docs_parses() {

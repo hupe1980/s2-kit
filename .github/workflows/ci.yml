@@ -42,6 +42,7 @@ jobs:
       # The integration tests need `testing`, so `no_std` runs the unit tests only —
       # still a majority of them, exercising the core without the standard library.
       - run: cargo test --lib --no-default-features
+      - run: cargo test --lib --no-default-features --features connect
       # The middle configuration: `std` and `uuid`, no drivers. `testing` is added
       # because the integration tests are written against it — without it this job
       # compiled nothing and reported success for it.
@@ -74,6 +75,8 @@ jobs:
       # to pick and the choice belongs to the firmware, not to this crate. The
       # application supplies every identifier there.
       - run: cargo build --no-default-features --target ${{ matrix.target }}
+      # S2 Connect's protocol is `no_std` too (`connect::proto`).
+      - run: cargo build --no-default-features --features connect --target ${{ matrix.target }}
 
   wasm:
     name: wasm32
@@ -87,6 +90,7 @@ jobs:
       # Same reason as the embedded job: `getrandom` on `wasm32-unknown-unknown` needs a
       # backend chosen by the application.
       - run: cargo build --no-default-features --target wasm32-unknown-unknown
+      - run: cargo build --no-default-features --features connect --target wasm32-unknown-unknown
 
   lint:
     name: clippy + rustfmt

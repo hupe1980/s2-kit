@@ -14,7 +14,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dependencies.s2-kit]
 path = ".."
-features = ["std", "uuid", "connect-client", "connect-server"]
+features = ["std", "uuid", "connect", "connect-client", "connect-server"]
 
 [[bin]]
 name = "decode"

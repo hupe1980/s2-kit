@@ -28,7 +28,7 @@ pub mod time;
 
 pub use common::*;
 pub use id::{Id, InvalidId};
-pub use time::{Duration, InvalidTimestamp, TimeOutOfRange, Timestamp};
+pub use time::{Duration, InvalidTimestamp, Step, Steps, TimeOutOfRange, Timed, Timestamp};
 
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;

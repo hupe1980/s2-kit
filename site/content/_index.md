@@ -94,8 +94,9 @@ messages in the standard's own walkthroughs; `s2-kit` reads all of them.
 
 ### Fits your stack
 
-Rust 1.88, `no_std + alloc`, `wasm32`. Times convert to `jiff` 1 and `time`. Exactly one
-TLS provider, or yours. Decimals of up to 15 digits come back as written.
+Rust 1.88, `no_std + alloc`, `wasm32`. The message model alone depends on four crates.
+Times convert to `jiff` 1 and `time`. Exactly one TLS provider, or yours. Decimals of up
+to 15 digits come back as written.
 
 </div>
 </div>

@@ -3,6 +3,7 @@
 # 1. Every roadmap item (### `#anchor`) in concepts/ROADMAP.md names one spec folder on a
 #    **Specified as:** line, and every folder under specs/ (outside archive/) is named once.
 # 2. Nothing published cites a path into concepts/, specs/ or .specify/: its reader cannot open it.
+# 3. Nor a planning id (SR-, FR-, CR-, SC- and three digits): it names a requirement in a spec the reader lacks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0; roadmap=concepts/ROADMAP.md
@@ -20,5 +21,7 @@ for d in specs/[0-9][0-9][0-9]-*/; do
 done
 leaks=$(grep -rnE '(^|[^A-Za-z0-9_-])(concepts/|specs/|\.specify/)' src README.md CHANGELOG.md site/content tests examples benches schema 2>/dev/null || true)
 [ -z "$leaks" ] || { echo "✗ the published tree cites a path its reader does not have:" >&2; echo "$leaks" | sed 's/^/  /' >&2; fail=1; }
+ids=$(grep -rnE '\b(SR|FR|CR|SC)-[0-9]{3}\b' src README.md CHANGELOG.md site/content tests examples benches 2>/dev/null || true)
+[ -z "$ids" ] || { echo "✗ the published tree cites a planning id:" >&2; echo "$ids" | sed 's/^/  /' >&2; fail=1; }
 [ "$fail" -eq 0 ] || exit 1
-echo "✓ $items roadmap items, each with its specification; no published path into concepts/, specs/ or .specify/"
+echo "✓ $items roadmap items, each with its specification; no published path into concepts/, specs/ or .specify/, no planning id"

@@ -197,7 +197,7 @@ mod tests {
         }
     }
 
-    /// FR-021: a node silent for `SEEN_TTL` gives its slot back.
+    /// A node silent for `SEEN_TTL` gives its slot back.
     #[test]
     fn a_node_that_stops_polling_is_forgotten() {
         let queue = LongPoll::default();

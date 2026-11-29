@@ -8,6 +8,24 @@ identifiers (`S2-FRBC-004`) and the `D`, `R`, `E` and `I` numbers cited from the
 their meaning, and a change to what a rule means gets a new identifier rather than a new
 definition.
 
+## [0.7.0] — 2026-11-29
+
+Breaking. Timelines that cannot be cut silently, and phase values for exact arithmetic.
+
+### Breaking
+
+- **`types::Steps` yields `Result<Step, TimeOutOfRange>`.** An element whose end does not fit
+  in a `Timestamp` is an `Err`, and nothing follows it. **⚠️ It used to end the iteration
+  there**, so a cut timeline read as a complete one. `for s in e.steps(t)` becomes
+  `let s = s?;`, or `.collect::<Result<Vec<_>, _>>()?`.
+
+### Added
+
+- `types::phases(values)` and `PowerMeasurement::phases()` return `Phases`: the symmetric
+  total or L1–L3, as decoded. `Phases::total()` and `Phases::max_per_phase()` (what a fuse is
+  rated for) are `f64` arithmetic on them. `electric_total` is `phases(..).map(Phases::total)`,
+  documented as an `f64` sum.
+
 ## [0.6.0] — 2026-11-29
 
 Breaking. A lean message model, and values a converter can use directly.
@@ -371,7 +389,8 @@ First release. Implements **S2 JSON v1.0.0** and **S2 Connect 1.0.0**.
   own published examples. The fixtures are kept verbatim and the findings asserted by
   name.
 
-[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/hupe1980/s2-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/s2-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/s2-kit/compare/v0.3.0...v0.4.0

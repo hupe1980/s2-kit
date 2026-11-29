@@ -83,7 +83,7 @@ struct site_content_docs_getting_started_md_1;
 ///
 /// ```
 /// use s2_kit::prelude::*;
-/// use s2_kit::types::electric_total;
+/// use s2_kit::types::phases;
 ///
 /// // An instruction's envelope, placed in time from its execution time.
 /// # let instruction: pebc::Instruction = serde_json::from_str(r#"{"message_id":"m1","id":"i1",
@@ -93,15 +93,16 @@ struct site_content_docs_getting_started_md_1;
 /// let quantity = CommodityQuantity::ElectricPower3PhaseSymmetric;
 /// let envelope = instruction.envelope_for(quantity).expect("an envelope");
 /// for step in envelope.steps(instruction.execution_time) {
+///     let step = step?; // an end beyond the representable range is an error, not a cut
 ///     println!("{} – {}: at least {} W", step.start, step.end, step.element.lower_limit);
 /// }
 ///
-/// // `3_PHASE_SYMMETRIC` is the total over three phases; L1–L3 are summed.
+/// // `3_PHASE_SYMMETRIC` is the total over three phases. `phases` hands over the values as
+/// // sent; `total` and `max_per_phase` are `f64` arithmetic on them.
 /// assert_eq!(quantity.per_phase(-4_200.0), Some(-1_400.0));
-/// assert_eq!(
-///     electric_total([(CommodityQuantity::ElectricPowerL1, 1_000.0), (CommodityQuantity::ElectricPowerL2, 2_000.0)]),
-///     Some(3_000.0),
-/// );
+/// let phases = phases([(CommodityQuantity::ElectricPowerL1, 1_000.0), (CommodityQuantity::ElectricPowerL2, 4_000.0)])
+///     .expect("per-phase values");
+/// assert_eq!((phases.total(), phases.max_per_phase()), (5_000.0, 4_000.0));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[allow(non_snake_case, dead_code)]

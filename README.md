@@ -133,8 +133,9 @@ refusals, nacks, ack timeouts and the *slowest* acknowledgement.
 
 **📏 Values a converter can use as they are.** `steps(start)` walks a power envelope, a
 power sequence or a forecast with each element's start and end instant. `value_for` looks a
-quantity up. `electric_total` adds up the phases: `3_PHASE_SYMMETRIC` is already the total,
-and a set that mixes it with L1–L3 has no total.
+quantity up. `phases` hands over the electric values as sent, with `total` and
+`max_per_phase`: `3_PHASE_SYMMETRIC` is already the total, and a set that mixes it with
+L1–L3 has none. A step whose end overflows is an error, never a shorter timeline.
 
 **🤝 S2 Connect end to end.** DNS-SD discovery, API version discovery, the challenge–response
 bound to the server's certificate, rate limit and mandatory delay in the state machine, a

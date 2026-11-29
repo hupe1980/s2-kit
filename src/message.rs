@@ -876,7 +876,7 @@ mod tests {
         assert!(serde_json::from_str::<Message>(bad).is_err());
     }
 
-    /// SR-001: CI runs this module with `serde_json/arbitrary_precision` on as well.
+    /// CI runs this module with `serde_json/arbitrary_precision` on as well.
     #[test]
     fn numbers_decode_whatever_serde_json_features_the_build_unifies() {
         let json =

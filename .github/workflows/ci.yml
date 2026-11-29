@@ -104,6 +104,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-features --all-targets
       - run: cargo clippy --no-default-features
+      # A requirement id (SR-, FR-, CR-, SC- and three digits) names an unpublished spec.
+      - name: No planning ids in the published tree
+        run: |
+          ! grep -rnE '\b(SR|FR|CR|SC)-[0-9]{3}\b' src README.md CHANGELOG.md site/content tests examples benches
 
   docs:
     name: rustdoc

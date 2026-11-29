@@ -242,22 +242,20 @@ mod tests {
         let e = envelope(&[1_800_000, 900_000]);
         let steps: Vec<_> = e
             .steps(t)
-            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
-            .collect();
+            .map(|s| s.map(|s| (s.start.unix_secs(), s.end.unix_secs())))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(steps, [(0, 1_800), (1_800, 2_700)]);
         assert_eq!(envelope(&[]).steps(t).count(), 0);
     }
 
     #[test]
-    fn a_step_whose_end_overflows_is_not_yielded() {
+    fn a_step_whose_end_overflows_is_an_error() {
         let late = Timestamp::from_unix(i64::MAX - 1, 0);
         let e = envelope(&[3_600_000, 1_000]);
         let mut steps = e.steps(late);
-        assert!(steps.next().is_none());
-        assert!(
-            steps.next().is_none(),
-            "fused: it does not resume with the next element"
-        );
+        assert_eq!(steps.next(), Some(Err(crate::types::TimeOutOfRange)));
+        assert_eq!(steps.next(), None, "nothing follows the error");
     }
 
     #[test]

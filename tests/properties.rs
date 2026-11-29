@@ -533,7 +533,7 @@ fn numbers_a_decimal_power_comes_back_as_written() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(10_000))]
 
-    /// SR-003: every decimal of at most 15 significant digits survives decode and encode
+    /// Every decimal of at most 15 significant digits survives decode and encode
     /// equal in value. Sixteen digits would not: two of them can share an `f64`.
     #[test]
     fn numbers_up_to_fifteen_significant_digits_survive_a_round_trip(

@@ -152,7 +152,7 @@ mod tests {
         )
     }
 
-    /// FR-015: a client that says nothing loses its slot after the handshake timeout, and a
+    /// A client that says nothing loses its slot after the handshake timeout, and a
     /// connection over the cap is closed on accept.
     #[tokio::test]
     async fn stalled_and_surplus_connections_are_closed() {

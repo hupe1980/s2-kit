@@ -283,8 +283,9 @@ mod tests {
         let start = Timestamp::from_unix(3_600, 0);
         let steps: alloc::vec::Vec<_> = s
             .steps(start)
-            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
-            .collect();
+            .map(|s| s.map(|s| (s.start.unix_secs(), s.end.unix_secs())))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(steps, [(3_600, 4_500)]);
         let step = s.elements.first().expect("an element");
         assert_eq!(

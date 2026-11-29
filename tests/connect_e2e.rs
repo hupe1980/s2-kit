@@ -282,7 +282,7 @@ async fn a_session_is_initiated_against_the_pinned_certificate() {
     let _ = harness.shutdown.send(());
 }
 
-/// FR-009: a transport failure leaves `client::Session` ready to try again. Without the
+/// A transport failure leaves `client::Session` ready to try again. Without the
 /// restart the second attempt would fail on its own state machine (`OutOfOrder`), not on
 /// the network.
 #[tokio::test]
@@ -326,7 +326,7 @@ async fn a_transport_failure_leaves_the_session_restartable() {
     );
 }
 
-/// FR-017: the fifteen-second pairing budget is read from the clock at each step, not
+/// The fifteen-second pairing budget is read from the clock at each step, not
 /// from the `now` the attempt started with.
 #[tokio::test]
 async fn the_pairing_budget_is_read_from_the_clock_at_each_step() {

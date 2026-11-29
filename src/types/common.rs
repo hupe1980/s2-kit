@@ -104,7 +104,8 @@ impl CommodityQuantity {
     }
 
     /// The power on each phase this quantity covers: `value` for L1, L2 and L3, a third of
-    /// it for `3_PHASE_SYMMETRIC`, `None` for anything that is not electric power.
+    /// it for `3_PHASE_SYMMETRIC` (an `f64` division), `None` for anything that is not
+    /// electric power.
     ///
     /// ```
     /// use s2_kit::types::CommodityQuantity;
@@ -179,22 +180,73 @@ impl CommodityQuantity {
     }
 }
 
-/// The total electric power of a set of values, over all phases.
+/// The electric power of a set of values, as sent: one three-phase total, or up to three
+/// per-phase values.
 ///
-/// `3_PHASE_SYMMETRIC` is already a total ([`CommodityQuantity::ElectricPower3PhaseSymmetric`]);
-/// L1, L2 and L3 are summed, counting only those present. Quantities that are not
-/// electric power are ignored. `None` when there is no electric value, when a quantity
-/// repeats, or when the symmetric total and a phase are both present: the standard does
-/// not say which wins, and adding them counts the load twice.
+/// [`phases`] builds it. The values are the decoded `f64`s, so they are what the peer wrote
+/// (up to 15 significant digits); [`total`](Self::total) and
+/// [`max_per_phase`](Self::max_per_phase) are `f64` arithmetic on them, and a converter that
+/// must be exact adds the parts itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phases {
+    /// `3_PHASE_SYMMETRIC`: the total, shared equally by the three phases.
+    Symmetric(f64),
+    /// L1, L2 and L3, each present only if the set carried it.
+    PerPhase {
+        /// `ELECTRIC.POWER.L1`.
+        l1: Option<f64>,
+        /// `ELECTRIC.POWER.L2`.
+        l2: Option<f64>,
+        /// `ELECTRIC.POWER.L3`.
+        l3: Option<f64>,
+    },
+}
+
+impl Phases {
+    /// The total over all phases: the symmetric value, or the per-phase values added in
+    /// `f64`, counting only those present. `100.1 + 200.2 + 300.3` is
+    /// `600.5999999999999`: a sum is not a value anyone wrote.
+    #[must_use]
+    pub fn total(self) -> f64 {
+        match self {
+            Self::Symmetric(total) => total,
+            Self::PerPhase { l1, l2, l3 } => {
+                l1.unwrap_or(0.0) + l2.unwrap_or(0.0) + l3.unwrap_or(0.0)
+            }
+        }
+    }
+
+    /// The highest load on any one phase, which is what a fuse is rated for: a third of a
+    /// symmetric total, or the largest per-phase value present.
+    #[must_use]
+    pub fn max_per_phase(self) -> f64 {
+        match self {
+            Self::Symmetric(total) => total / 3.0,
+            Self::PerPhase { l1, l2, l3 } => [l1, l2, l3]
+                .into_iter()
+                .flatten()
+                .fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+}
+
+/// The electric values of a set of `(quantity, value)` pairs, as [`Phases`].
+///
+/// Quantities that are not electric power are ignored. `None` when there is no electric
+/// value, when a quantity repeats, or when the symmetric total and a phase are both present:
+/// the standard does not say which wins, and adding them counts the load twice.
 ///
 /// ```
-/// use s2_kit::types::{CommodityQuantity::*, electric_total};
+/// use s2_kit::types::{CommodityQuantity::*, Phases, phases};
 ///
-/// assert_eq!(electric_total([(ElectricPowerL1, 1_000.0), (ElectricPowerL2, 2_000.0), (ElectricPowerL3, 3_000.0)]), Some(6_000.0));
-/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 11_000.0)]), Some(11_000.0));
-/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 3_000.0), (ElectricPowerL1, 1_000.0)]), None);
+/// assert_eq!(
+///     phases([(ElectricPowerL1, 100.1), (ElectricPowerL3, 300.3)]),
+///     Some(Phases::PerPhase { l1: Some(100.1), l2: None, l3: Some(300.3) }),
+/// );
+/// assert_eq!(phases([(ElectricPower3PhaseSymmetric, 11_000.0)]), Some(Phases::Symmetric(11_000.0)));
+/// assert_eq!(phases([(ElectricPower3PhaseSymmetric, 3_000.0), (ElectricPowerL1, 1_000.0)]), None);
 /// ```
-pub fn electric_total<I>(values: I) -> Option<f64>
+pub fn phases<I>(values: I) -> Option<Phases>
 where
     I: IntoIterator<Item = (CommodityQuantity, f64)>,
 {
@@ -212,10 +264,29 @@ where
         }
     }
     match (symmetric, l1, l2, l3) {
-        (Some(total), None, None, None) => Some(total),
+        (Some(total), None, None, None) => Some(Phases::Symmetric(total)),
         (Some(_), ..) | (None, None, None, None) => None,
-        (None, a, b, c) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0) + c.unwrap_or(0.0)),
+        (None, l1, l2, l3) => Some(Phases::PerPhase { l1, l2, l3 }),
     }
+}
+
+/// The total electric power of a set of values: [`phases`], then [`Phases::total`].
+///
+/// An `f64` sum. The number guarantee covers values as written, not sums of them; for exact
+/// arithmetic take the parts from [`phases`].
+///
+/// ```
+/// use s2_kit::types::{CommodityQuantity::*, electric_total};
+///
+/// assert_eq!(electric_total([(ElectricPowerL1, 1_000.0), (ElectricPowerL2, 2_000.0), (ElectricPowerL3, 3_000.0)]), Some(6_000.0));
+/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 11_000.0)]), Some(11_000.0));
+/// assert_eq!(electric_total([(ElectricPower3PhaseSymmetric, 3_000.0), (ElectricPowerL1, 1_000.0)]), None);
+/// ```
+pub fn electric_total<I>(values: I) -> Option<f64>
+where
+    I: IntoIterator<Item = (CommodityQuantity, f64)>,
+{
+    phases(values).map(Phases::total)
 }
 
 /// The way a Resource Manager expresses its flexibility.
@@ -1181,10 +1252,16 @@ impl PowerMeasurement {
             .map(|v| v.value)
     }
 
-    /// The total electric power measured, over all phases: see [`electric_total`].
+    /// The electric values measured, as sent: see [`phases`].
+    #[must_use]
+    pub fn phases(&self) -> Option<Phases> {
+        phases(self.values.iter().map(|v| (v.commodity_quantity, v.value)))
+    }
+
+    /// The total electric power measured, an `f64` sum: see [`electric_total`].
     #[must_use]
     pub fn electric_total(&self) -> Option<f64> {
-        electric_total(self.values.iter().map(|v| (v.commodity_quantity, v.value)))
+        self.phases().map(Phases::total)
     }
 }
 
@@ -1284,6 +1361,33 @@ mod tests {
     }
 
     #[test]
+    fn phases_are_the_values_as_sent() {
+        use CommodityQuantity::*;
+        // The parts are what was decoded; only their sum is float arithmetic.
+        let p = phases([
+            (ElectricPowerL1, 100.1),
+            (ElectricPowerL2, 200.2),
+            (ElectricPowerL3, 300.3),
+        ]);
+        assert_eq!(
+            p,
+            Some(Phases::PerPhase {
+                l1: Some(100.1),
+                l2: Some(200.2),
+                l3: Some(300.3)
+            })
+        );
+        assert_eq!(p.map(Phases::total), Some(100.1 + 200.2 + 300.3));
+        assert_eq!(Phases::Symmetric(11_040.0).max_per_phase(), 3_680.0);
+        let split = phases([(ElectricPowerL1, 1_000.0), (ElectricPowerL2, 4_000.0)]).unwrap();
+        assert_eq!(split.max_per_phase(), 4_000.0);
+        assert_eq!(
+            phases([(ElectricPower3PhaseSymmetric, 1.0), (ElectricPowerL1, 1.0)]),
+            None
+        );
+    }
+
+    #[test]
     fn a_measurement_answers_by_quantity() {
         use CommodityQuantity::*;
         let m = PowerMeasurement {
@@ -1316,8 +1420,9 @@ mod tests {
         };
         let steps: alloc::vec::Vec<_> = f
             .steps()
-            .map(|s| (s.start.unix_secs(), s.end.unix_secs()))
-            .collect();
+            .map(|s| s.map(|s| (s.start.unix_secs(), s.end.unix_secs())))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(steps, [(1_000, 1_060), (1_060, 1_090)]);
         let first = f.elements.first().expect("an element");
         assert!(

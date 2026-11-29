@@ -778,9 +778,10 @@ timed!(
 
 /// The elements of a timeline, in order, each with the instant it starts and ends.
 ///
-/// Each element starts where the one before it ended. The iteration ends early only at an
-/// element whose end does not fit in a [`Timestamp`]: no step has a wrapped or clamped
-/// end. Within the schema's bounds (288 elements, years up to 9999) that cannot happen.
+/// Each element starts where the one before it ended. An element whose end does not fit in
+/// a [`Timestamp`] is an `Err(TimeOutOfRange)`, and nothing follows it, so a cut timeline is
+/// never mistaken for a complete one. Within the schema's bounds (288 elements, years up to
+/// 9999) it cannot happen.
 ///
 /// ```
 /// use s2_kit::types::{Duration, Timestamp, pebc::{PowerEnvelope, PowerEnvelopeElement}};
@@ -794,7 +795,8 @@ timed!(
 ///     ])
 ///     .build();
 /// let t = Timestamp::parse("2026-12-01T11:00:00Z")?;
-/// let steps: Vec<_> = envelope.steps(t).map(|s| (s.start.to_string(), s.end.to_string())).collect();
+/// let steps = envelope.steps(t).collect::<Result<Vec<_>, _>>()?;
+/// let steps: Vec<_> = steps.iter().map(|s| (s.start.to_string(), s.end.to_string())).collect();
 /// assert_eq!(steps, [
 ///     ("2026-12-01T11:00:00Z".into(), "2026-12-01T11:30:00Z".into()),
 ///     ("2026-12-01T11:30:00Z".into(), "2026-12-01T11:45:00Z".into()),
@@ -819,17 +821,19 @@ impl<'a, T: Timed> Steps<'a, T> {
 }
 
 impl<'a, T: Timed> Iterator for Steps<'a, T> {
-    type Item = Step<'a, T>;
+    type Item = Result<Step<'a, T>, TimeOutOfRange>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let start = self.next?;
         let element = self.elements.next()?;
         self.next = start.checked_add(element.duration());
-        let end = self.next?;
-        Some(Step {
-            start,
-            end,
-            element,
+        Some(match self.next {
+            Some(end) => Ok(Step {
+                start,
+                end,
+                element,
+            }),
+            None => Err(TimeOutOfRange),
         })
     }
 

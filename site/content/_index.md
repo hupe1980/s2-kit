@@ -39,7 +39,8 @@ an authorised WebSocket.
 ### Why a library
 
 Other implementations stop at *parse, acknowledge, dispatch*, and every application
-rebuilds the state table, revocation, timers and instruction resolution, each differently.
+rebuilds the state table, revocation, timers, instruction resolution and scheduling,
+each differently.
 
 </div>
 </div>

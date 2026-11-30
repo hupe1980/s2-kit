@@ -37,6 +37,8 @@ pub struct RmConfig {
     /// A timeout is an **event**, not a disconnect, so this value is low-stakes.
     pub ack_timeout: Duration,
     /// What to do about a message that is not allowed in the current state.
+    ///
+    /// See [`strict_ordering`](Self::strict_ordering).
     pub out_of_order: OutOfOrderPolicy,
     /// How far a peer's clock may differ before it is worth reporting.
     pub skew_tolerance: Duration,
@@ -57,6 +59,11 @@ pub struct RmConfig {
     /// session that always starts at zero always recommends two seconds — a back-off that
     /// does not back off.
     pub reconnect_attempt: u32,
+    /// How many instructions may wait for their `execution_time`, or `None` to hand
+    /// every instruction over on receipt.
+    ///
+    /// Set with [`scheduling`](Self::scheduling), which says what changes.
+    pub max_scheduled: Option<usize>,
 }
 
 impl Default for RmConfig {
@@ -72,6 +79,7 @@ impl Default for RmConfig {
             s2_connect: false,
             validate_outbound: true,
             reconnect_attempt: 0,
+            max_scheduled: None,
         }
     }
 }
@@ -104,6 +112,12 @@ impl RmConfig {
     }
 
     /// Close the session when a message arrives out of order, instead of reporting it.
+    ///
+    /// Choose this for a Resource Manager that drives equipment over a bare WebSocket. A
+    /// `SelectControlType` or instruction before the `HandshakeResponse` was decoded
+    /// under a schema version nobody agreed, and so would everything after it. Under S2
+    /// Connect the version is agreed before the first message, so this cannot happen.
+    /// The default, [`OutOfOrderPolicy::Report`], suits a gateway or analyzer.
     #[must_use]
     pub fn strict_ordering(mut self) -> Self {
         self.out_of_order = OutOfOrderPolicy::Close;
@@ -125,6 +139,29 @@ impl RmConfig {
     #[must_use]
     pub const fn after_failed_attempts(mut self, attempts: u32) -> Self {
         self.reconnect_attempt = attempts;
+        self
+    }
+
+    /// Hold each instruction until its `execution_time`, keeping at most `max` waiting.
+    ///
+    /// S2: "When to start. In the past means as soon as possible." With this on:
+    ///
+    /// - [`RmEvent::Instruction`] is not emitted. The session answers `ACCEPTED` on
+    ///   receipt and queues the instruction.
+    /// - When it is due, the session answers `STARTED` and emits [`RmEvent::Due`],
+    ///   explained against what is in force then. A past `execution_time` is due at once.
+    /// - A `RevokeObject` for a waiting instruction removes it and answers `REVOKED`.
+    ///   Aborting a started one is the application's call.
+    /// - `SelectControlType` and the end of the session clear the queue.
+    /// - A future instruction beyond `max` is answered `REJECTED` and reported as
+    ///   [`RmEvent::InstructionRejected`].
+    ///
+    /// [`poll_timeout`](RmSession::poll_timeout) includes the next due time. `max` is
+    /// capped at [`Registry::MAX_TRACKED`](super::Registry::MAX_TRACKED), the instruction
+    /// identifiers the session remembers.
+    #[must_use]
+    pub fn scheduling(mut self, max: usize) -> Self {
+        self.max_scheduled = Some(max.min(super::core::Registry::MAX_TRACKED));
         self
     }
 }
@@ -167,7 +204,21 @@ pub enum RmEvent {
     /// The CEM deactivated the control type.
     Deselected,
     /// An instruction arrived, was acknowledged, and resolved.
+    ///
+    /// Not emitted with [`RmConfig::scheduling`], which emits [`Due`](Self::Due) when
+    /// the instruction's time comes instead.
     Instruction(Box<Instructed>),
+    /// A scheduled instruction is due: carry it out now. The session has already
+    /// answered `STARTED`. Only with [`RmConfig::scheduling`].
+    Due(Box<Instructed>),
+    /// A future instruction was answered `REJECTED` because the scheduling queue was
+    /// full. Only with [`RmConfig::scheduling`].
+    InstructionRejected {
+        /// The instruction's identifier.
+        id: Id,
+        /// Which kind of instruction it was.
+        kind: MessageKind,
+    },
     /// A description that was published for the future is now in force.
     DescriptionActivated {
         /// Which message became effective.
@@ -213,6 +264,12 @@ pub enum RmEvent {
     Refused {
         /// What it claimed to be.
         kind: Option<MessageKind>,
+        /// Its `message_id`, which the `ReceptionStatus` names. `None` when the text was
+        /// too broken to find one.
+        message_id: Option<Id>,
+        /// The instruction's own `id`, when it was an instruction that decoded. This is
+        /// what an `InstructionStatusUpdate` and a `RevokeObject` name.
+        instruction_id: Option<Id>,
         /// How it was refused.
         status: ReceptionStatusValues,
         /// Everything wrong with it.
@@ -286,6 +343,8 @@ pub struct RmSession {
     handshake_seen: bool,
     policy: Option<Box<dyn InboundPolicy + Send>>,
     backoff: Backoff,
+    /// Accepted instructions not yet due, earliest first. Empty unless scheduling.
+    pending: Vec<Instructed>,
 }
 
 impl core::fmt::Debug for RmSession {
@@ -295,6 +354,7 @@ impl core::fmt::Debug for RmSession {
             .field("profile", &self.core.profile)
             .field("outstanding_acks", &self.core.acks.outstanding())
             .field("queued", &self.core.outbox.len())
+            .field("scheduled", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -324,7 +384,16 @@ impl RmSession {
             handshake_seen: false,
             policy: None,
             backoff: Backoff::default(),
+            pending: Vec::new(),
         }
+    }
+
+    /// The instructions waiting for their `execution_time`, earliest first.
+    ///
+    /// Always empty without [`RmConfig::scheduling`]. Each explanation is the one
+    /// computed on receipt; [`RmEvent::Due`] carries a fresh one.
+    pub fn scheduled(&self) -> impl ExactSizeIterator<Item = &Instructed> {
+        self.pending.iter()
     }
 
     /// Install a hook consulted before every inbound message is acknowledged.
@@ -425,7 +494,14 @@ impl RmSession {
     /// When [`handle_timeout`](Self::handle_timeout) next has something to do.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Timestamp> {
-        self.core.poll_timeout()
+        let core = self.core.poll_timeout();
+        if self.core.state.is_closed() {
+            return core;
+        }
+        match (core, self.pending.first()) {
+            (Some(a), Some(due)) => Some(a.min(due.explanation.execution_time)),
+            (a, due) => a.or(due.map(|d| d.explanation.execution_time)),
+        }
     }
 
     /// Feed in one text frame. Never fails: every failure is answered and reported.
@@ -481,14 +557,17 @@ impl RmSession {
                 }
                 let mut report = Report::new();
                 report.push(rules::DECODE_FAILED, "", error.to_string());
+                let message_id = error.peek().and_then(|p| p.message_id);
                 self.events.push_back(RmEvent::Refused {
                     kind,
+                    message_id,
+                    instruction_id: None,
                     status: status.status,
                     report: report.clone(),
                 });
                 Inbound {
                     kind,
-                    message_id: error.peek().and_then(|p| p.message_id),
+                    message_id,
                     status: status.status,
                     report,
                 }
@@ -568,6 +647,8 @@ impl RmSession {
                     || report.contains(rules::NOT_ALLOWED_FOR_ROLE));
             self.events.push_back(RmEvent::Refused {
                 kind: Some(kind),
+                message_id: Some(id),
+                instruction_id: message.instruction_id(),
                 status,
                 report: report.clone(),
             });
@@ -599,6 +680,8 @@ impl RmSession {
             refusal.push(rules::APPLICATION_REFUSED, "", diagnostic);
             self.events.push_back(RmEvent::Refused {
                 kind: Some(kind),
+                message_id: Some(id),
+                instruction_id: message.instruction_id(),
                 status,
                 report: refusal,
             });
@@ -679,6 +762,8 @@ impl RmSession {
                 self.send_details(now);
             }
             Message::SelectControlType(select) => {
+                // A schedule belongs to the control type it was made for.
+                self.pending.clear();
                 let control_type = select.control_type;
                 if control_type == ControlType::NoSelection {
                     self.core.state = SessionState::Connected;
@@ -700,6 +785,17 @@ impl RmSession {
                 self.core
                     .registry
                     .revoke(revoke.object_type, revoke.object_id);
+                // Only a waiting instruction; aborting a started one is the
+                // application's call.
+                let target = Some((revoke.object_type, revoke.object_id));
+                if let Some(i) = self
+                    .pending
+                    .iter()
+                    .position(|p| p.message.revokable_id() == target)
+                {
+                    self.pending.remove(i);
+                    self.answer(revoke.object_id, InstructionStatus::Revoked, now);
+                }
                 self.events.push_back(RmEvent::Revoked {
                     object_type: revoke.object_type,
                     object_id: revoke.object_id,
@@ -726,15 +822,74 @@ impl RmSession {
                 explain(&message, &ctx)
             };
             if let Some(explanation) = explanation {
-                self.events
-                    .push_back(RmEvent::Instruction(Box::new(Instructed {
-                        id,
-                        kind: message.kind(),
-                        message,
-                        explanation,
-                    })));
+                let instructed = Instructed {
+                    id,
+                    kind: message.kind(),
+                    message,
+                    explanation,
+                };
+                match self.config.max_scheduled {
+                    Some(max) => self.schedule(instructed, max, now),
+                    None => self
+                        .events
+                        .push_back(RmEvent::Instruction(Box::new(instructed))),
+                }
             }
         }
+    }
+
+    /// Accept an instruction and hold it until it is due, or start it now.
+    fn schedule(&mut self, instructed: Instructed, max: usize, now: Timestamp) {
+        let at = instructed.explanation.execution_time;
+        if at > now && self.pending.len() >= max {
+            self.answer(instructed.id, InstructionStatus::Rejected, now);
+            self.events.push_back(RmEvent::InstructionRejected {
+                id: instructed.id,
+                kind: instructed.kind,
+            });
+            return;
+        }
+        self.answer(instructed.id, InstructionStatus::Accepted, now);
+        if at <= now {
+            // "In the past means as soon as possible."
+            self.start(instructed, now);
+        } else {
+            // After any waiting for the same instant: ties run in arrival order.
+            let i = self
+                .pending
+                .partition_point(|p| p.explanation.execution_time <= at);
+            self.pending.insert(i, instructed);
+        }
+    }
+
+    /// Hand a due instruction to the application, explained as of now.
+    fn start(&mut self, mut instructed: Instructed, now: Timestamp) {
+        let seen = self.core.acks.seen_ids();
+        let fresh = {
+            let ctx = self.core.registry.context(
+                self.core.profile,
+                EnergyManagementRole::Cem,
+                self.core.state.phase(),
+                self.core.s2_connect,
+                now,
+                &seen,
+                self.core.skew_tolerance,
+            );
+            explain(&instructed.message, &ctx)
+        };
+        if let Some(explanation) = fresh {
+            instructed.explanation = explanation;
+        }
+        self.answer(instructed.id, InstructionStatus::Started, now);
+        self.events.push_back(RmEvent::Due(Box::new(instructed)));
+    }
+
+    /// Send an `InstructionStatusUpdate` on the scheduler's behalf.
+    ///
+    /// Cannot fail in practice: the queue exists only in `ControlTypeSelected`, holds no
+    /// more identifiers than the registry, and statuses only move forward.
+    fn answer(&mut self, instruction_id: Id, status: InstructionStatus, now: Timestamp) {
+        let _ = self.instruction_status(instruction_id, status, now);
     }
 
     fn on_reception_status(
@@ -781,7 +936,11 @@ impl RmSession {
         }
     }
 
-    /// Let time pass: expire acknowledgements and activate scheduled descriptions.
+    /// Let time pass: expire acknowledgements, activate scheduled descriptions, and
+    /// start scheduled instructions that are due.
+    ///
+    /// Descriptions first, so an instruction due at the instant a new description takes
+    /// effect is explained against that description.
     pub fn handle_timeout(&mut self, now: Timestamp) {
         for handle in self.core.acks.expire(now) {
             self.events.push_back(RmEvent::AckTimedOut(handle));
@@ -790,6 +949,16 @@ impl RmSession {
             self.events.push_back(RmEvent::DescriptionActivated {
                 kind: message.kind(),
             });
+        }
+        if self.core.state.is_closed() {
+            return;
+        }
+        let due = self
+            .pending
+            .partition_point(|p| p.explanation.execution_time <= now);
+        let due: Vec<_> = self.pending.drain(..due).collect();
+        for instructed in due {
+            self.start(instructed, now);
         }
     }
 
@@ -924,6 +1093,8 @@ impl RmSession {
             #[cfg(not(feature = "std"))]
             _ => Some(self.backoff.ceiling(self.core.reconnect_attempt)),
         };
+        // Nobody is left to revoke what is queued.
+        self.pending.clear();
         self.core.state = SessionState::Closed(reason.clone());
         self.events.push_back(RmEvent::Closed {
             reason,

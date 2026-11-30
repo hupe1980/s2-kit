@@ -168,6 +168,7 @@ async fn run(socket: Socket) -> Result<(), Box<dyn std::error::Error>> {
                     kind,
                     status,
                     report,
+                    ..
                 } => {
                     println!("REFUSED {kind:?} with {status:?}: {report}");
                     REFUSALS.fetch_add(1, Ordering::Relaxed);

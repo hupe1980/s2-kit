@@ -110,6 +110,8 @@ FRBC.Instruction instr0 on actuator1 → Charging (charge) at factor 0.6,
 
 The unit comes from the `CommodityQuantity`, not a hard-coded `W`: some are litres, grams
 or degrees Celsius.
+With `RmConfig::scheduling`, the session also holds each one until its `execution_time` and
+sends `ACCEPTED`, `STARTED`, `REVOKED` and `REJECTED` itself.
 
 **🔍 Rule identifiers on the wire.** Every failing `ReceptionStatus` carries the rule that
 failed, so a refusal is greppable across a fleet:

@@ -224,6 +224,9 @@ pub enum CemEvent {
     Refused {
         /// What it claimed to be.
         kind: Option<MessageKind>,
+        /// Its `message_id`, which the `ReceptionStatus` names. `None` when the text was
+        /// too broken to find one.
+        message_id: Option<Id>,
         /// How it was refused.
         status: ReceptionStatusValues,
         /// Everything wrong with it.
@@ -468,14 +471,16 @@ impl CemSession {
                 }
                 let mut report = Report::new();
                 report.push(rules::DECODE_FAILED, "", error.to_string());
+                let message_id = error.peek().and_then(|p| p.message_id);
                 self.events.push_back(CemEvent::Refused {
                     kind,
+                    message_id,
                     status: status.status,
                     report: report.clone(),
                 });
                 Inbound {
                     kind,
-                    message_id: error.peek().and_then(|p| p.message_id),
+                    message_id,
                     status: status.status,
                     report,
                 }
@@ -552,6 +557,7 @@ impl CemSession {
                     || report.contains(rules::NOT_ALLOWED_FOR_ROLE));
             self.events.push_back(CemEvent::Refused {
                 kind: Some(kind),
+                message_id: Some(id),
                 status,
                 report: report.clone(),
             });
@@ -582,6 +588,7 @@ impl CemSession {
             refusal.push(rules::APPLICATION_REFUSED, "", diagnostic);
             self.events.push_back(CemEvent::Refused {
                 kind: Some(kind),
+                message_id: Some(id),
                 status,
                 report: refusal,
             });

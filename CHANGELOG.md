@@ -8,6 +8,25 @@ identifiers (`S2-FRBC-004`) and the `D`, `R`, `E` and `I` numbers cited from the
 their meaning, and a change to what a rule means gets a new identifier rather than a new
 definition.
 
+## [0.8.0] — 2026-11-30
+
+Breaking. A Resource Manager that keeps the schedule, and refusals that name what they
+refused.
+
+### Breaking
+
+- `RmEvent::Refused` has new fields `message_id` and `instruction_id`; `CemEvent::Refused`
+  has `message_id`. A pattern that lists every field needs `..`.
+
+### Added
+
+- `RmConfig::scheduling(max)` holds each instruction until its `execution_time`. The
+  session answers `ACCEPTED` on receipt, then `STARTED` with `RmEvent::Due` when due;
+  `REVOKED` for a revoked waiting instruction; `REJECTED` with
+  `RmEvent::InstructionRejected` beyond `max`. `SelectControlType` and close clear the
+  queue. `poll_timeout` includes the next due time; `RmSession::scheduled()` lists the
+  queue. Off by default: `RmEvent::Instruction` still arrives on receipt.
+
 ## [0.7.0] — 2026-11-29
 
 Breaking. Timelines that cannot be cut silently, and phase values for exact arithmetic.
@@ -389,7 +408,8 @@ First release. Implements **S2 JSON v1.0.0** and **S2 Connect 1.0.0**.
   own published examples. The fixtures are kept verbatim and the findings asserted by
   name.
 
-[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/hupe1980/s2-kit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/s2-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/s2-kit/compare/v0.4.0...v0.5.0

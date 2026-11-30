@@ -40,6 +40,20 @@ It also says when an instruction *cannot* be carried out:
 … ; blocked by Minimum discharge time (cooldown)
 ```
 
+## Instructions on time
+
+An instruction carries an `execution_time`: "when to start; in the past means as soon as
+possible". By default the Resource Manager hands it over on receipt as
+`RmEvent::Instruction`. With `RmConfig::default().scheduling(96)` the session keeps the
+schedule instead:
+
+- `ACCEPTED` on receipt; `STARTED` and `RmEvent::Due` when it is due.
+- `REVOKED` when the CEM revokes one still waiting.
+- `REJECTED` and `RmEvent::InstructionRejected` beyond the bound.
+- Cleared on `SelectControlType` and on close.
+
+`poll_timeout` includes the next due time.
+
 ## What the engine remembers
 
 - **The state table.** `S2C` says what may be sent when. The engine refuses outbound
@@ -105,9 +119,10 @@ The *sum* of round trips is stored, so it can be added up across a fleet;
 
 ## Reconnecting
 
-`Closed { reconnect_after }` is the `Backoff` **ceiling** for the attempt, not a
-randomised delay — the core draws no random numbers. A session covers one connection, so
-pass the attempt number in:
+`Closed { reconnect_after }` is the delay `S2C §Reconnection strategy` prescribes,
+already randomised with `std`. Without `std` it is the `Backoff` ceiling, and
+`Backoff::delay` draws from it. A session covers one connection, so pass the attempt
+number in:
 
 ```rust,ignore
 let mut attempt = 0;
@@ -119,9 +134,7 @@ loop {
 }
 ```
 
-Without it every close recommends the same two seconds. Under S2 Connect,
-`connect::client::Session::backoff()` draws the random delay `S2C §Reconnection strategy`
-prescribes from that ceiling.
+Without it every close recommends at most two seconds.
 
 ## An idle session goes quiet
 

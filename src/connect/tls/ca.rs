@@ -100,6 +100,8 @@ impl LanCa {
             self.certificate_pem,
             self.issuer.key().serialize_pem()
         )
+        // The PEM encoder writes `\r\n` on Windows.
+        .replace("\r\n", "\n")
     }
 
     /// The fingerprint clients pin.
@@ -243,6 +245,8 @@ mod tests {
         let restarted = LanCa::from_pem(&ca.to_pem()).unwrap();
         assert_eq!(restarted.fingerprint(), ca.fingerprint());
         assert_eq!(restarted.to_pem(), ca.to_pem());
+        let crlf = ca.to_pem().replace('\n', "\r\n");
+        assert_eq!(LanCa::from_pem(&crlf).unwrap().to_pem(), ca.to_pem());
         let renewed = restarted.issue(["evse.local"]).unwrap();
         assert!(verify(&pinned, &renewed.chain, "evse.local", NOW).is_ok());
         assert!(verify(&pinned, &renewed.chain, "other.local", NOW).is_err());

@@ -91,18 +91,23 @@ jobs:
     needs: verify
     if: github.event_name == 'push' || inputs.dry-run == false
     runs-on: ubuntu-latest
-    # The token lives in an environment rather than in plain repository secrets, so a
-    # publish can require a review and a fork's workflow can never reach it.
+    # Trusted publishing: crates.io accepts this repository, workflow and environment, and
+    # issues a token for this run only. There is no stored secret.
     environment:
       name: crates-io
       url: https://crates.io/crates/s2-kit
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
       - name: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --all-features --locked
 
   github-release:

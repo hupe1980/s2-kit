@@ -1,4 +1,33 @@
 {% extends "base.html" %}
+{% block structured_data %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareSourceCode",
+      "name": {{ config.title | json_encode | safe }},
+      "description": {{ section.description | json_encode | safe }},
+      "url": "{{ config.base_url | safe }}/",
+      "codeRepository": "{{ config.extra.repository | safe }}",
+      "sameAs": ["{{ config.extra.crate | safe }}", "{{ config.extra.api_docs | safe }}"],
+      "programmingLanguage": "Rust",
+      "license": ["https://spdx.org/licenses/Apache-2.0.html", "https://spdx.org/licenses/MIT.html"],
+      "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} },
+      "about": { "@type": "Thing", "name": "S2 energy flexibility standard (EN 50491-12-2)", "url": "{{ config.extra.standard | safe }}" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for item in section.extra.faq %}
+        { "@type": "Question", "name": {{ item.q | json_encode | safe }}, "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} } }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
+    }
+  ]
+}
+</script>
+{% endblock structured_data %}
 {% block content %}
 <section class="hero">
   <h1>The S2 energy flexibility standard,<br><span class="accent">in Rust</span>.</h1>
@@ -10,9 +39,13 @@
   <pre class="install"><code>cargo add s2-kit</code></pre>
 </section>
 
-{#- The same wrapper every other page gets: `<main>` carries no gutter and no measure, and
-    `.grid` sets `max-width: none` because it expects to sit inside this. -#}
 <div class="prose">
 {{ section.content | safe }}
+
+<h2 id="faq">Frequently asked questions</h2>
+{%- for item in section.extra.faq %}
+<h3>{{ item.q }}</h3>
+<p>{{ item.a }}</p>
+{%- endfor %}
 </div>
 {% endblock content %}

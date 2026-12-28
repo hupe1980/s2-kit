@@ -2,6 +2,7 @@
 title = "DDBC.AverageDemandRateForecast"
 description = "The DDBC.AverageDemandRateForecast type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "DDBC.AverageDemandRateForecast — S2 data model"
 generated = true
 +++
 

@@ -2,6 +2,7 @@
 title = "FRBC.UsageForecast"
 description = "The FRBC.UsageForecast type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "FRBC.UsageForecast — S2 data model"
 generated = true
 +++
 

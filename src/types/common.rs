@@ -124,15 +124,6 @@ impl CommodityQuantity {
         }
     }
 
-    /// Whether this quantity is a power at all.
-    ///
-    /// `HEAT.TEMPERATURE` is the one that is not, and treating it as one is a mistake
-    /// the enum cannot otherwise stop.
-    #[must_use]
-    pub const fn is_power(self) -> bool {
-        !matches!(self, Self::HeatTemperature)
-    }
-
     /// The unit a value of this quantity is expressed in.
     ///
     /// Four of the ten are not watts (`S2J schemas/CommodityQuantity`: litres per second,
@@ -334,20 +325,6 @@ impl ControlType {
             Self::PowerEnvelopeBasedControl
                 | Self::PowerProfileBasedControl
                 | Self::OperationModeBasedControl
-                | Self::FillRateBasedControl
-                | Self::DemandDrivenBasedControl
-        )
-    }
-
-    /// Whether the control type is built on operation modes, transitions and timers.
-    ///
-    /// the S2 documentation, *Operation modes*: OMBC, FRBC and DDBC share that machinery; PEBC
-    /// and PPBC "each have their own approach".
-    #[must_use]
-    pub const fn uses_operation_modes(self) -> bool {
-        matches!(
-            self,
-            Self::OperationModeBasedControl
                 | Self::FillRateBasedControl
                 | Self::DemandDrivenBasedControl
         )
@@ -651,8 +628,8 @@ impl RevokableObjects {
     /// Which role owns this kind of object, and may therefore revoke it.
     ///
     /// The S2 Connect state table lists `RevokeObject` only in the RM's column, but this
-    /// enum contains every instruction type, which only a CEM sends. The mismatch is
-    /// erratum E6; both roles are accepted and a mismatch is a warning.
+    /// enum contains every instruction type, which only a CEM sends (erratum E6). So each
+    /// role may revoke its own objects, and not the other's.
     #[must_use]
     pub const fn owner(self) -> EnergyManagementRole {
         match self {

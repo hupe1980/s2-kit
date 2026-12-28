@@ -1,7 +1,8 @@
 +++
 title = "InstructionStatus"
-description = "Indicates the current status of an instruction."
+description = "Indicates the current status of an instruction. InstructionStatus in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "InstructionStatus — S2 data model"
 generated = true
 +++
 

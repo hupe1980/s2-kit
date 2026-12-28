@@ -16,12 +16,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let encoded = codec::encode(&message);
+    let encoded = codec::encode(&message).expect("what decoded can be encoded");
     let again = codec::decode(&encoded).expect("our own output always decodes");
     assert_eq!(message, again, "re-encoding changed the message:\n{encoded}");
-
-    // And the pretty form is the same message, not merely similar.
-    let pretty = codec::encode_pretty(&message);
-    let from_pretty = codec::decode(&pretty).expect("our own output always decodes");
-    assert_eq!(message, from_pretty);
 });

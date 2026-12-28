@@ -295,11 +295,11 @@ proptest! {
                 values: vec![PowerValue::new(CommodityQuantity::ElectricPowerL1, value)],
             }),
         ] {
-            let text = encode(&message);
+            let text = encode(&message).unwrap();
             let back = decode(&text).expect("what we encode, we decode");
             prop_assert_eq!(&back, &message, "{}", text);
             // Canonical: encoding the decoded form reproduces the bytes exactly.
-            prop_assert_eq!(encode(&back), text);
+            prop_assert_eq!(encode(&back).unwrap(), text);
         }
     }
 
@@ -331,7 +331,7 @@ proptest! {
         prop_assert_eq!(&pruned, &expected);
 
         // What came back out has nothing left to prune.
-        let again = decode_with(&encode(&first.message), &options).expect("a re-decode");
+        let again = decode_with(&encode(&first.message).unwrap(), &options).expect("a re-decode");
         prop_assert!(again.pruned.is_empty());
         prop_assert_eq!(again.message, first.message);
     }
@@ -516,7 +516,7 @@ fn storage_status(number: &str) -> String {
 #[test]
 fn numbers_a_decimal_power_comes_back_as_written() {
     for written in ["1234.5", "0.1", "-7.25", "230000.0", "0.000125"] {
-        let encoded = encode(&decode(&storage_status(written)).unwrap());
+        let encoded = encode(&decode(&storage_status(written)).unwrap()).unwrap();
         assert_eq!(
             normalized(fill_level_text(&encoded)),
             normalized(written),
@@ -525,7 +525,7 @@ fn numbers_a_decimal_power_comes_back_as_written() {
     }
     // Equal in value, not in text.
     assert_eq!(
-        fill_level_text(&encode(&decode(&storage_status("1234")).unwrap())),
+        fill_level_text(&encode(&decode(&storage_status("1234")).unwrap()).unwrap()),
         "1234.0"
     );
 }
@@ -542,7 +542,7 @@ proptest! {
         exponent in -20i32..=20,
     ) {
         let written = format!("{}{mantissa}e{exponent}", if negative { "-" } else { "" });
-        let encoded = encode(&decode(&storage_status(&written)).unwrap());
+        let encoded = encode(&decode(&storage_status(&written)).unwrap()).unwrap();
         prop_assert_eq!(normalized(fill_level_text(&encoded)), normalized(&written));
     }
 }

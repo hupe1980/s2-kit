@@ -1,12 +1,8 @@
 //! The long-polling queue behind `POST /v1/waitForPairing`.
 //!
-//! `S2C §Long-polling` exists for one kind of node: a Resource Manager that is "purely an
-//! HTTPS client", with no listening socket. Nothing can dial it, so it dials out and holds
-//! a request open, and the endpoint answers when a person presses a button there.
-//!
-//! That makes this the one place where an S2 Connect server has something to *say* rather
-//! than something to answer: a queue per client node, a wake-up when something is added,
-//! and a hold of [`LONG_POLL_HOLD`] before answering "nothing yet".
+//! For a Resource Manager that is "purely an HTTPS client" (`S2C §Long-polling`): a queue
+//! per client node, a wake-up when something is added, and a hold of [`LONG_POLL_HOLD`]
+//! before answering "nothing yet".
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

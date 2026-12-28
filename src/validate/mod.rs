@@ -1,13 +1,11 @@
 //! The semantic validator: everything JSON Schema cannot say.
 //!
-//! A message can satisfy the schema completely and still be wrong. An operation mode
-//! whose fill-level bands leave a gap, an envelope outside the bounds the Resource
-//! Manager published, an instruction naming an actuator that does not exist, a
-//! percentile band below the one beneath it — all of these are schema-valid, and all of
-//! them are what `INVALID_CONTENT` exists for: "Message contents is invalid (e.g.
-//! contains a non-existing ID). Somewhat equivalent to BAD_REQUEST in HTTP."
+//! Fill-level bands that leave a gap, an envelope outside the published bounds or an
+//! instruction naming an actuator that does not exist all match the schema. They are what
+//! `INVALID_CONTENT` is for: "Message contents is invalid (e.g. contains a non-existing
+//! ID)."
 //!
-//! # Three layers, never collapsed
+//! # Three layers
 //!
 //! | Layer | Answered by | A failure becomes |
 //! |---|---|---|
@@ -15,17 +13,11 @@
 //! | Is it internally consistent? | this module, with [`Context::empty`] | `INVALID_CONTENT` |
 //! | Is it consistent with the session? | this module, with a full [`Context`] | `INVALID_CONTENT` |
 //!
-//! The types accept whatever the schema accepts — a factor of 1.3 is representable —
-//! because a proxy has to be able to carry a message it would refuse to send, and
-//! because answering `INVALID_CONTENT` requires having decoded the message first.
-//!
 //! # Severity
 //!
 //! An [`Error`](Severity::Error) is a requirement the standard states plainly. A
-//! [`Warning`](Severity::Warning) is one it leaves ambiguous — and there are more of
-//! those than anyone would like, each citing its `[s2-json #n]` issue or its `E` number
-//! as errata. Warnings never refuse traffic: another conforming
-//! implementation is entitled to read the same silence differently.
+//! [`Warning`](Severity::Warning) is one it leaves ambiguous, and never refuses traffic:
+//! another conforming implementation may read the same silence differently.
 //!
 //! ```
 //! use s2_kit::prelude::*;
@@ -53,15 +45,18 @@ mod messages;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Display;
 
 use crate::message::MessageKind;
-use crate::schema;
+use crate::model::{resolve_transition, timer_label};
+use crate::schema::ArrayBounds;
 use crate::types::common::{
     CommodityQuantity, ControlType, EnergyManagementRole, InstructionStatus, NumberRange,
-    ReceptionStatusValues, ResourceManagerDetails, RevokableObjects,
+    ReceptionStatusValues, ResourceManagerDetails, RevokableObjects, Timer, Transition,
 };
 use crate::types::{Duration, Id, Timestamp, WireProfile, ddbc, frbc, ombc, pebc, ppbc};
 
+pub use crate::schema::Path;
 pub use rules::Rule;
 pub use state::{Allowance, Phase, allowed};
 
@@ -127,45 +122,80 @@ impl core::fmt::Display for Violation {
     }
 }
 
-/// Everything wrong with one message.
+/// What is wrong with one message.
+///
+/// Holds at most [`Report::MAX_VIOLATIONS`]: a peer decides how many mistakes one message
+/// contains, and nobody reads the ten thousandth. See [`Report::is_truncated`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Report {
     violations: Vec<Violation>,
+    truncated: bool,
 }
 
 impl Report {
+    /// The most violations one report lists.
+    pub const MAX_VIOLATIONS: usize = 64;
+
     /// An empty report.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             violations: Vec::new(),
+            truncated: false,
         }
     }
 
     /// Record a violation. The severity comes from the catalogue.
-    pub fn push(&mut self, rule: RuleId, path: &str, message: impl Into<String>) {
-        let severity = rule.rule().map_or(Severity::Error, |r| r.severity);
-        self.violations.push(Violation {
-            rule,
-            severity,
-            path: path.to_string(),
-            message: message.into(),
-            related: Vec::new(),
-        });
+    pub fn push(&mut self, rule: RuleId, path: impl Display, message: impl Display) {
+        self.push_related(rule, path, message, []);
     }
 
     /// Record a violation that involves particular identifiers.
+    ///
+    /// `path` and `message` are written out only if the violation is kept.
     pub fn push_related(
         &mut self,
         rule: RuleId,
-        path: &str,
-        message: impl Into<String>,
+        path: impl Display,
+        message: impl Display,
         related: impl IntoIterator<Item = Id>,
     ) {
-        self.push(rule, path, message);
-        if let Some(last) = self.violations.last_mut() {
-            last.related = related.into_iter().collect();
+        let severity = || rule.rule().map_or(Severity::Error, |r| r.severity);
+        if self.make_room(severity) {
+            self.violations.push(Violation {
+                rule,
+                severity: severity(),
+                path: path.to_string(),
+                message: message.to_string(),
+                related: related.into_iter().collect(),
+            });
         }
+    }
+
+    /// Whether another violation of this severity fits. In a full report an error takes
+    /// the place of a warning, so that what refuses a message is never what was cut.
+    fn make_room(&mut self, severity: impl Fn() -> Severity) -> bool {
+        if self.violations.len() < Self::MAX_VIOLATIONS {
+            return true;
+        }
+        self.truncated = true;
+        let last_warning = self
+            .violations
+            .iter()
+            .rposition(|v| v.severity == Severity::Warning);
+        match last_warning {
+            Some(at) if severity() == Severity::Error => {
+                self.violations.remove(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether more was wrong than the report lists.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// Every violation, errors and warnings alike.
@@ -236,7 +266,12 @@ impl Report {
 
     /// Fold another report into this one.
     pub fn extend(&mut self, other: Report) {
-        self.violations.extend(other.violations);
+        self.truncated |= other.truncated;
+        for violation in other.violations {
+            if self.make_room(|| violation.severity) {
+                self.violations.push(violation);
+            }
+        }
     }
 }
 
@@ -247,6 +282,9 @@ impl core::fmt::Display for Report {
                 writeln!(f)?;
             }
             write!(f, "{v}")?;
+        }
+        if self.truncated {
+            write!(f, "\n(there is more wrong, not listed here)")?;
         }
         Ok(())
     }
@@ -278,13 +316,13 @@ pub struct TimerState {
 
 /// What the cross-message rules need to know.
 ///
-/// [`Context::empty`] runs the rules that need nothing but the message in front of them,
-/// which is what makes the validator usable on a lone JSON file. A session fills in the
-/// rest.
-/// Fields are public and the struct is deliberately **not** `#[non_exhaustive]`: a
-/// proxy, an analyzer or a test builds one with `Context { frbc: Some(&system),
-/// ..Context::empty() }`, and a marker that forbids struct-update syntax would take that
-/// away for the sake of a guarantee this crate does not need before 1.0.
+/// Every table is an `Option`, and the difference matters: `None` is "not known", which
+/// skips the rules that need it, and `Some(&[])` is "there are none", which makes any
+/// reference into it wrong. [`Context::empty`] knows nothing, so it runs only the rules
+/// that need no more than the message.
+///
+/// Not `#[non_exhaustive]`, so that `Context { frbc: Some(&system), ..Context::empty() }`
+/// works outside this crate.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Context<'a> {
     /// The negotiated wire profile.
@@ -307,25 +345,23 @@ pub struct Context<'a> {
     /// The effective DDBC system description.
     pub ddbc: Option<&'a ddbc::SystemDescription>,
     /// Power constraints currently published.
-    pub pebc_constraints: &'a [pebc::PowerConstraints],
+    pub pebc_constraints: Option<&'a [pebc::PowerConstraints]>,
     /// Power profiles currently published.
-    pub ppbc_profiles: &'a [ppbc::PowerProfileDefinition],
+    pub ppbc_profiles: Option<&'a [ppbc::PowerProfileDefinition]>,
     /// Instruction identifiers the CEM has already used.
-    pub instructions: &'a [Id],
+    pub instructions: Option<&'a [Id]>,
     /// `(message_id, instruction_id)` for each of them, so that a status update naming
     /// the wrong one of the two can say which mistake was made.
-    pub instruction_messages: &'a [(Id, Id)],
+    pub instruction_messages: Option<&'a [(Id, Id)]>,
     /// The latest status of each instruction.
-    pub instruction_statuses: &'a [(Id, InstructionStatus)],
-    /// Message identifiers already seen this session.
-    pub seen_message_ids: &'a [Id],
+    pub instruction_statuses: Option<&'a [(Id, InstructionStatus)]>,
     /// Objects published this session, and so revokable.
-    pub published: &'a [(RevokableObjects, Id)],
+    pub published: Option<&'a [(RevokableObjects, Id)]>,
     /// The operation mode each actuator is in, keyed by actuator (`Id::NIL` for OMBC,
     /// which has a single machine).
-    pub active_modes: &'a [(Id, Id)],
+    pub active_modes: Option<&'a [(Id, Id)]>,
     /// When each actuator's timers finish.
-    pub timers: &'a [TimerState],
+    pub timers: Option<&'a [TimerState]>,
     /// The present fill level, once the storage has reported one.
     pub fill_level: Option<f64>,
     /// The local clock, for the skew rule.
@@ -385,21 +421,14 @@ impl<'a> Context<'a> {
         self.phase.active_control_type()
     }
 
-    /// Whether cross-message rules can run at all.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.sender.is_none() && self.details.is_none() && self.phase == Phase::Connected
-    }
-
-    fn timer_finished_at(&self, actuator: &Id, timer: &Id) -> Option<Timestamp> {
-        self.timers
-            .iter()
-            .find(|t| t.actuator == *actuator && t.timer == *timer)
-            .map(|t| t.finished_at)
+    /// When an instruction takes effect: "When the specified execution time is in the past,
+    /// execution must start as soon as possible." `None` without a clock.
+    fn effective(&self, execution_time: Timestamp) -> Option<Timestamp> {
+        self.now.map(|now| now.max(execution_time))
     }
 
     fn active_mode_of(&self, actuator: &Id) -> Option<Id> {
-        self.active_modes
+        self.active_modes?
             .iter()
             .find(|(a, _)| a == actuator)
             .map(|(_, m)| *m)
@@ -409,12 +438,12 @@ impl<'a> Context<'a> {
 /// Something that can be checked against the standard's semantics.
 pub trait Validate {
     /// Check, recording everything wrong at `path` and below.
-    fn validate_at(&self, path: &str, ctx: &Context<'_>, out: &mut Report);
+    fn validate_at(&self, path: Path<'_>, ctx: &Context<'_>, out: &mut Report);
 
     /// Check, returning a fresh report.
     fn validate(&self, ctx: &Context<'_>) -> Report {
         let mut report = Report::new();
-        self.validate_at("", ctx, &mut report);
+        self.validate_at(Path::Root, ctx, &mut report);
         report
     }
 }
@@ -429,7 +458,7 @@ pub fn rules_markdown() -> String {
     let mut out = String::from(
         "# Rule catalogue\n\n\
          Generated from `s2_kit::validate::rules::RULES` — do not edit.\n\n\
-         Every rule quotes the sentence it implements. An **error** is a requirement the\n\
+         Every rule names its source. An **error** is a requirement the\n\
          standard states plainly; a **warning** is one it leaves ambiguous, silent or\n\
          self-contradictory, and never refuses traffic. The identifier travels in the\n\
          `diagnostic_label` of every failing `ReceptionStatus` this crate sends.\n\n",
@@ -465,47 +494,35 @@ pub fn rules_markdown() -> String {
 // Shared checks
 // ---------------------------------------------------------------------------
 
-pub(crate) fn child(path: &str, name: &str) -> String {
-    format!("{path}/{name}")
-}
-
-pub(crate) fn index(path: &str, i: usize) -> String {
-    format!("{path}/{i}")
-}
-
 /// A number that cannot be encoded is not a number S2 can carry.
-pub(crate) fn check_finite(value: f64, path: &str, out: &mut Report) {
+fn check_finite(value: f64, path: Path<'_>, out: &mut Report) {
     if !value.is_finite() {
         out.push(
             rules::NON_FINITE,
             path,
-            format!("{value} cannot be represented in JSON"),
+            format_args!("{value} cannot be represented in JSON"),
         );
     }
 }
 
-/// A range whose ends are a *factor-0 value* and a *factor-1 value*, not a low and a
-/// high.
+/// A range with no stated order, so only finiteness is checked.
 ///
-/// `S2J schemas/FRBC.OperationModeElement.fill_rate`: "The lower_boundary of the
-/// NumberRange is associated with an operation_mode_factor of 0, the upper_boundary is
-/// associated with an operation_mode_factor of 1." Nothing says the first is the
-/// smaller, and for a discharging battery it is not: its fill rate runs from 0 down to
-/// −0.0025, and its power from 0 down to −5000 W. Only finiteness is checked here.
-pub(crate) fn check_interpolated(range: NumberRange, path: &str, out: &mut Report) {
-    check_finite(range.start_of_range, &child(path, "start_of_range"), out);
-    check_finite(range.end_of_range, &child(path, "end_of_range"), out);
+/// Usually the values at factor 0 and at factor 1 (`S2J schemas/
+/// FRBC.OperationModeElement.fill_rate`), and for a discharging battery the second is the
+/// smaller one.
+fn check_unordered(range: NumberRange, path: Path<'_>, out: &mut Report) {
+    check_finite(range.start_of_range, path.child("start_of_range"), out);
+    check_finite(range.end_of_range, path.child("end_of_range"), out);
 }
 
 /// A range whose start must not be after its end, where the standard says so.
-pub(crate) fn check_range(range: NumberRange, path: &str, out: &mut Report) {
-    check_finite(range.start_of_range, &child(path, "start_of_range"), out);
-    check_finite(range.end_of_range, &child(path, "end_of_range"), out);
-    if range.is_finite() && range.start_of_range > range.end_of_range {
+fn check_range(range: NumberRange, path: Path<'_>, out: &mut Report) {
+    check_unordered(range, path, out);
+    if range.start_of_range > range.end_of_range {
         out.push(
             rules::RANGE_ORDER,
             path,
-            format!(
+            format_args!(
                 "start_of_range {} is after end_of_range {}",
                 range.start_of_range, range.end_of_range
             ),
@@ -514,14 +531,13 @@ pub(crate) fn check_range(range: NumberRange, path: &str, out: &mut Report) {
 }
 
 /// A band whose start must be *strictly* below its end, as fill-level bands are.
-pub(crate) fn check_band(range: NumberRange, path: &str, out: &mut Report) {
-    check_finite(range.start_of_range, &child(path, "start_of_range"), out);
-    check_finite(range.end_of_range, &child(path, "end_of_range"), out);
-    if range.is_finite() && range.start_of_range >= range.end_of_range {
+fn check_band(range: NumberRange, path: Path<'_>, out: &mut Report) {
+    check_unordered(range, path, out);
+    if range.start_of_range >= range.end_of_range {
         out.push(
             rules::RANGE_STRICT_ORDER,
             path,
-            format!(
+            format_args!(
                 "fill level band {}..{} is empty; the start must be below the end",
                 range.start_of_range, range.end_of_range
             ),
@@ -529,63 +545,83 @@ pub(crate) fn check_band(range: NumberRange, path: &str, out: &mut Report) {
     }
 }
 
-pub(crate) fn check_factor(factor: f64, path: &str, out: &mut Report) {
+fn check_factor(factor: f64, path: Path<'_>, out: &mut Report) {
     check_finite(factor, path, out);
     if factor.is_finite() && !(0.0..=1.0).contains(&factor) {
         out.push(
             rules::FACTOR_RANGE,
             path,
-            format!("operation mode factor {factor} is outside [0, 1]"),
+            format_args!("operation mode factor {factor} is outside [0, 1]"),
         );
     }
 }
 
-/// Checks an array against the `minItems`/`maxItems` the schema gives it.
-pub(crate) fn check_array(
-    type_name: &str,
-    property: &str,
-    len: usize,
-    path: &str,
-    out: &mut Report,
-) {
-    let Some(bounds) = schema::type_spec(type_name)
-        .and_then(|t| t.property(property))
-        .and_then(|p| p.kind.bounds())
-    else {
+/// Checks an array against the `minItems` and `maxItems` the schema gives it.
+///
+/// Used through [`bounded!`], which looks the bounds up at compile time.
+fn check_array(bounds: ArrayBounds, len: usize, path: Path<'_>, out: &mut Report) {
+    if bounds.accepts(len as u64) {
         return;
-    };
-    if !bounds.accepts(len as u64) {
-        out.push(
+    }
+    let min = bounds.min.unwrap_or(0);
+    match bounds.max {
+        Some(max) => out.push(
             rules::ARRAY_BOUNDS,
-            &child(path, property),
-            format!(
-                "{len} items, but the schema allows {}..={}",
-                bounds.min.unwrap_or(0),
-                bounds
-                    .max
-                    .map_or_else(|| "unbounded".to_string(), |m| m.to_string())
-            ),
-        );
+            path,
+            format_args!("{len} items, but the schema allows {min}..={max}"),
+        ),
+        None => out.push(
+            rules::ARRAY_BOUNDS,
+            path,
+            format_args!("{len} items, but the schema asks for at least {min}"),
+        ),
+    }
+}
+
+/// `bounded!(items, "Owner", "property", path, out)`: [`check_array`] with the bounds of
+/// `Owner.property`. A name the schema does not have fails to compile.
+macro_rules! bounded {
+    ($items:expr, $owner:literal, $property:literal, $path:expr, $out:expr) => {
+        $crate::validate::check_array(
+            const { $crate::schema::array_bounds($owner, $property) },
+            $items.len(),
+            $path.child($property),
+            $out,
+        )
+    };
+}
+use bounded;
+
+/// Which quantities have been seen, without allocating.
+#[derive(Default)]
+struct Quantities(u16);
+
+impl Quantities {
+    /// Adds one, and says whether it was new.
+    fn insert(&mut self, quantity: CommodityQuantity) -> bool {
+        let bit = 1 << quantity as u16;
+        let new = self.0 & bit == 0;
+        self.0 |= bit;
+        new
     }
 }
 
 /// "at most one item per commodity_quantity", which appears on every power array.
-pub(crate) fn check_unique_quantities<I>(quantities: I, path: &str, out: &mut Report)
-where
-    I: IntoIterator<Item = CommodityQuantity>,
-{
-    let mut seen: Vec<CommodityQuantity> = Vec::new();
+fn check_unique_quantities(
+    quantities: impl IntoIterator<Item = CommodityQuantity>,
+    path: Path<'_>,
+    out: &mut Report,
+) {
+    let mut seen = Quantities::default();
     let mut per_phase = false;
     let mut symmetric = false;
     for q in quantities {
-        if seen.contains(&q) {
+        if !seen.insert(q) {
             out.push(
                 rules::ONE_VALUE_PER_QUANTITY,
                 path,
-                format!("{} appears more than once", q.as_str()),
+                format_args!("{} appears more than once", q.as_str()),
             );
-        } else {
-            seen.push(q);
         }
         per_phase |= q.is_per_phase_electric();
         symmetric |= q == CommodityQuantity::ElectricPower3PhaseSymmetric;
@@ -601,50 +637,62 @@ where
 }
 
 /// Identifiers must be unique within the scope the standard names.
-pub(crate) fn check_unique_ids<'i, I>(ids: I, scope: &str, path: &str, out: &mut Report)
-where
-    I: IntoIterator<Item = &'i Id>,
-{
-    let mut seen: Vec<&Id> = Vec::new();
-    for id in ids {
-        if seen.contains(&id) {
+///
+/// Returns them sorted, for [`check_transitions`] to search.
+fn check_unique_ids<'i>(
+    ids: impl Iterator<Item = &'i Id>,
+    scope: &str,
+    path: Path<'_>,
+    out: &mut Report,
+) -> Vec<&'i Id> {
+    let mut sorted: Vec<&Id> = ids.collect();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        if let [a, b] = pair
+            && a == b
+        {
             out.push_related(
                 rules::DUPLICATE_ID,
                 path,
-                format!("{id} appears more than once within {scope}"),
-                [*id],
+                format_args!("{a} appears more than once within {scope}"),
+                [**a],
             );
-        } else {
-            seen.push(id);
         }
     }
+    sorted
 }
 
-/// Bands must tile their range with no gap and no overlap.
-pub(crate) fn check_contiguous(
-    ranges: &[NumberRange],
+/// Bands must tile their range with no gap and no overlap, in whatever order they are
+/// listed: the standard asks for "contiguous", not for ascending.
+fn check_contiguous(
+    bands: impl Iterator<Item = NumberRange> + Clone,
     rule: RuleId,
-    what: &str,
-    path: &str,
+    path: Path<'_>,
     out: &mut Report,
 ) {
-    for (i, pair) in ranges.windows(2).enumerate() {
-        let [a, b] = pair else { continue };
-        if !a.is_finite() || !b.is_finite() {
-            continue;
-        }
-        // A few ULPs rather than one: a boundary a Resource Manager *computed* — 100/3,
-        // a kWh converted from Wh — lands a bit or two either side of the same boundary
-        // written out by hand, and a rule that calls that a gap reports arithmetic rather
-        // than a defect. A real gap in a fill-level band is a whole unit, not a bit.
-        let tolerance =
-            4.0 * f64::EPSILON * a.end_of_range.abs().max(b.start_of_range.abs()).max(1.0);
-        if (a.end_of_range - b.start_of_range).abs() > tolerance {
+    if bands.clone().any(|band| !band.is_finite()) {
+        return; // reported already, and it has no place in an order
+    }
+    // Nearly every message lists its bands in order, and then nothing needs sorting.
+    if bands
+        .clone()
+        .zip(bands.clone().skip(1))
+        .all(|(a, b)| touch(a, b))
+    {
+        return;
+    }
+    let mut sorted: Vec<(usize, NumberRange)> = bands.enumerate().collect();
+    sorted.sort_by(|(_, a), (_, b)| a.start_of_range.total_cmp(&b.start_of_range));
+    for pair in sorted.windows(2) {
+        if let [(_, a), (i, b)] = pair
+            && !touch(*a, *b)
+        {
             out.push(
                 rule,
-                &index(path, i + 1),
-                format!(
-                    "{what} are not contiguous: the previous band ends at {} and this one starts at {}",
+                path.index(*i),
+                format_args!(
+                    "the bands are not contiguous: the one below ends at {} and this one \
+                     starts at {}",
                     a.end_of_range, b.start_of_range
                 ),
             );
@@ -652,59 +700,50 @@ pub(crate) fn check_contiguous(
     }
 }
 
+/// Whether `b` starts where `a` ends, give or take a few ULPs: a boundary that was
+/// computed on one side, such as 100/3, lands a bit away from the one written by hand.
+fn touch(a: NumberRange, b: NumberRange) -> bool {
+    let scale = a.end_of_range.abs().max(b.start_of_range.abs()).max(1.0);
+    (a.end_of_range - b.start_of_range).abs() <= 4.0 * f64::EPSILON * scale
+}
+
 /// Confidence bands run from the lower limit up to the upper.
-pub(crate) fn check_percentiles(
-    bands: &[(&'static str, Option<f64>); 7],
-    path: &str,
-    out: &mut Report,
-) {
+fn check_percentiles(bands: &[(&'static str, Option<f64>); 7], path: Path<'_>, out: &mut Report) {
     let mut previous: Option<(&str, f64)> = None;
     for (name, value) in bands {
         let Some(value) = *value else { continue };
-        check_finite(value, &child(path, name), out);
+        check_finite(value, path.child(name), out);
+        if !value.is_finite() {
+            continue;
+        }
         if let Some((previous_name, previous_value)) = previous
-            && value.is_finite()
-            && previous_value.is_finite()
             && value < previous_value
         {
             out.push(
                 rules::PERCENTILE_ORDER,
-                &child(path, name),
-                format!("{name} ({value}) is below {previous_name} ({previous_value})"),
+                path.child(name),
+                format_args!("{name} ({value}) is below {previous_name} ({previous_value})"),
             );
         }
-        if value.is_finite() {
-            previous = Some((name, value));
-        }
+        previous = Some((name, value));
     }
 }
 
 /// How far ahead a *scheduled* instant may be before it reads as a mistake.
-///
-/// A year. `valid_from`, `start_time` and `execution_time` are allowed to be in the
-/// future — that is what they are for — so the only thing worth saying about one is that
-/// it is so far away that nothing will still be running when it arrives.
-pub(crate) const SCHEDULING_HORIZON: Duration = Duration::from_secs(365 * 86_400);
+const SCHEDULING_HORIZON: Duration = Duration::from_secs(365 * 86_400);
 
-/// A timestamp that says when something *happened*, checked against the local clock.
+/// A timestamp that says when something *happened*, so it may be ahead of the local clock
+/// by no more than [`skew_tolerance`](Context::skew_tolerance).
 ///
-/// `measurement_timestamp`, `transition_timestamp` and an `InstructionStatusUpdate`'s
-/// `timestamp` all describe the past. One of them in the future means the two clocks
-/// disagree, and by how much is exactly what
-/// [`skew_tolerance`](Context::skew_tolerance) is for — the knob would be decoration if
-/// this were the fixed horizon the scheduled instants need.
-///
-/// Nothing is ever reported for a timestamp in the *past*: the standard says plainly that
-/// one means "already" (`S2J messages/FRBC.TimerStatus.finished_at`), and a device whose
-/// clock is a minute slow is a device, not a fault.
-pub(crate) fn check_observed(at: Timestamp, path: &str, ctx: &Context<'_>, out: &mut Report) {
+/// The past is never reported: the standard says it means "already".
+fn check_observed(at: Timestamp, path: Path<'_>, ctx: &Context<'_>, out: &mut Report) {
     let Some(now) = ctx.now else { return };
     let ahead = at.saturating_duration_since(now);
     if ahead > ctx.skew_tolerance {
         out.push(
             rules::TIMESTAMP_SKEW,
             path,
-            format!(
+            format_args!(
                 "{at} says something has already happened, but it is {} ms ahead of \
                  the local clock ({now}), which tolerates {} ms of skew",
                 ahead.as_millis(),
@@ -715,35 +754,48 @@ pub(crate) fn check_observed(at: Timestamp, path: &str, ctx: &Context<'_>, out: 
 }
 
 /// A timestamp that says when something *will* happen, checked for plausibility only.
-pub(crate) fn check_scheduled(at: Timestamp, path: &str, ctx: &Context<'_>, out: &mut Report) {
+fn check_scheduled(at: Timestamp, path: Path<'_>, ctx: &Context<'_>, out: &mut Report) {
     let Some(now) = ctx.now else { return };
-    let ahead = at.saturating_duration_since(now);
-    if ahead > SCHEDULING_HORIZON {
+    if at.saturating_duration_since(now) > SCHEDULING_HORIZON {
         out.push(
             rules::TIMESTAMP_SKEW,
             path,
-            format!("{at} is more than a year ahead of the local clock ({now})"),
+            format_args!("{at} is more than a year ahead of the local clock ({now})"),
         );
     }
 }
 
-/// Transitions may only name modes and timers of their own scope.
-pub(crate) fn check_transitions(
-    transitions: &[crate::types::common::Transition],
-    mode_ids: &[Id],
-    timer_ids: &[Id],
+/// Transitions may only name modes and timers of their own scope. Both lists are sorted.
+fn check_transitions(
+    transitions: &[Transition],
+    modes: &[&Id],
+    timers: &[&Id],
     rule: RuleId,
-    path: &str,
+    path: Path<'_>,
     out: &mut Report,
 ) {
     for (i, transition) in transitions.iter().enumerate() {
-        let at = index(path, i);
+        let at = path.index(i);
+        bounded!(
+            transition.start_timers,
+            "Transition",
+            "start_timers",
+            at,
+            out
+        );
+        bounded!(
+            transition.blocking_timers,
+            "Transition",
+            "blocking_timers",
+            at,
+            out
+        );
         for (field, id) in [("from", &transition.from), ("to", &transition.to)] {
-            if !mode_ids.contains(id) {
+            if modes.binary_search(&id).is_err() {
                 out.push_related(
                     rule,
-                    &child(&at, field),
-                    format!("{id} is not an operation mode of this description"),
+                    at.child(field),
+                    format_args!("{id} is not an operation mode of this description"),
                     [*id],
                 );
             }
@@ -753,138 +805,131 @@ pub(crate) fn check_transitions(
             ("blocking_timers", &transition.blocking_timers),
         ] {
             for id in ids {
-                if !timer_ids.contains(id) {
+                if timers.binary_search(&id).is_err() {
                     out.push_related(
                         rule,
-                        &child(&at, field),
-                        format!("{id} is not a timer of this description"),
+                        at.child(field),
+                        format_args!("{id} is not a timer of this description"),
                         [*id],
                     );
                 }
             }
         }
         if let Some(cost) = transition.transition_costs {
-            check_finite(cost, &child(&at, "transition_costs"), out);
+            check_finite(cost, at.child("transition_costs"), out);
         }
     }
 }
 
-/// The shared part of every instruction check: does the mode exist, is it allowed now,
-/// and is the move it asks for blocked?
-pub(crate) struct ModeCheck<'a> {
-    pub actuator: Option<&'a Id>,
-    pub mode: &'a Id,
-    pub abnormal_condition: bool,
-    pub abnormal_only: bool,
-    pub transitions: &'a [crate::types::common::Transition],
-    pub timers: &'a [crate::types::common::Timer],
+/// An instruction to put a state machine in a mode.
+struct ModeCheck<'a> {
+    /// [`Id::NIL`] for OMBC, which has a single machine.
+    actuator: Id,
+    mode: Id,
+    execution_time: Timestamp,
+    abnormal_condition: bool,
+    /// Whether the mode itself is for abnormal conditions only.
+    abnormal_only: bool,
+    transitions: &'a [Transition],
+    timers: &'a [Timer],
 }
 
-pub(crate) fn check_instruction_context(
-    check: &ModeCheck<'_>,
-    path: &str,
-    ctx: &Context<'_>,
-    out: &mut Report,
-) {
+/// Whether the mode is allowed, and whether a transition leads there when the instruction
+/// takes effect.
+fn check_mode_change(check: &ModeCheck<'_>, path: Path<'_>, ctx: &Context<'_>, out: &mut Report) {
     if check.abnormal_only && !check.abnormal_condition {
-        out.push_related(
-            rules::ABNORMAL_ONLY,
-            path,
-            format!(
-                "{} may only be used during an abnormal condition, \
-                 and abnormal_condition is false",
-                check.mode
-            ),
-            [*check.mode],
-        );
+        abnormal_only(check.mode, path, out);
     }
 
-    let actuator = check.actuator.copied().unwrap_or(Id::NIL);
-    let Some(active) = ctx.active_mode_of(&actuator) else {
+    let Some(active) = ctx.active_mode_of(&check.actuator) else {
         return;
     };
-    if active == *check.mode {
-        // the S2 documentation, *Operation modes*: "A CEM is also always allowed to request the
-        // RM to go the same Operation Mode as the currently active one, but with a
-        // different factor. It is not necessary for the RM to define a Transition from
-        // that Operation Mode to itself."
+    if active == check.mode {
+        // The S2 documentation, *Operation modes*: "It is not necessary for the RM to define
+        // a Transition from that Operation Mode to itself."
         return;
     }
 
-    let Some(transition) = check
-        .transitions
-        .iter()
-        .find(|t| t.from == active && t.to == *check.mode)
-    else {
+    let at = ctx.effective(check.execution_time);
+    // Without a clock nothing is known to be running.
+    let timers = at.and(ctx.timers).unwrap_or_default();
+    let Some(best) = resolve_transition(
+        check.transitions,
+        (active, check.mode),
+        check.abnormal_condition,
+        check.actuator,
+        timers,
+        at.unwrap_or(check.execution_time),
+    ) else {
         out.push_related(
             rules::NO_SUCH_TRANSITION,
             path,
-            format!("no transition is described from {active} to {}", check.mode),
-            [active, *check.mode],
+            format_args!("no transition is described from {active} to {}", check.mode),
+            [active, check.mode],
         );
         return;
     };
-
-    if transition.abnormal_condition_only && !check.abnormal_condition {
-        out.push_related(
-            rules::ABNORMAL_ONLY,
-            path,
-            format!(
-                "transition {} may only be used during an abnormal condition",
-                transition.id
-            ),
-            [transition.id],
-        );
-    }
-
-    if let Some(now) = ctx.now {
-        for timer_id in &transition.blocking_timers {
-            // A timer nobody has reported on is not a finished timer: the standard says
-            // an unstarted timer carries "an arbitrary DateTimeStamp in the past", which
-            // means silence tells us nothing either way.
-            if let Some(finished_at) = ctx.timer_finished_at(&actuator, timer_id)
-                && finished_at > now
-            {
-                let label = check
-                    .timers
-                    .iter()
-                    .find(|t| t.id == *timer_id)
-                    .and_then(|t| t.diagnostic_label.as_deref())
-                    .unwrap_or("timer");
-                out.push_related(
-                    rules::BLOCKED_BY_TIMER,
-                    path,
-                    format!("{label} {timer_id} does not finish until {finished_at}"),
-                    [*timer_id],
-                );
-            }
+    if best.abnormal_only_misuse {
+        // Only for an instruction that is due: which mode will be active later is a guess,
+        // and a guess refuses nothing.
+        if at.is_none_or(|at| ctx.now == Some(at)) {
+            abnormal_only(best.transition.id, path, out);
         }
+    } else if let Some(id) = best.blocked_by.first()
+        && let Some(timer) = timers
+            .iter()
+            .find(|t| t.actuator == check.actuator && t.timer == *id)
+    {
+        out.push_related(
+            rules::BLOCKED_BY_TIMER,
+            path,
+            format_args!(
+                "{} {id} does not finish until {}",
+                timer_label(check.timers, id).unwrap_or("timer"),
+                timer.finished_at
+            ),
+            [*id],
+        );
     }
 }
 
-/// Rules that apply to every message, whatever it is.
-pub(crate) fn check_envelope(
-    kind: MessageKind,
-    message_id: Option<Id>,
-    ctx: &Context<'_>,
-    out: &mut Report,
-) {
+/// "Indicates if this ... may only be used during an abnormal condition", and this is not.
+fn abnormal_only(id: Id, path: Path<'_>, out: &mut Report) {
+    out.push_related(
+        rules::ABNORMAL_ONLY,
+        path,
+        format_args!(
+            "{id} may only be used during an abnormal condition, \
+             and abnormal_condition is false"
+        ),
+        [id],
+    );
+}
+
+/// Whether the message may be sent at all. When it may not, nothing else about it matters.
+fn check_envelope(kind: MessageKind, path: Path<'_>, ctx: &Context<'_>, out: &mut Report) -> bool {
     if let Some(sender) = ctx.sender {
         match state::allowed(ctx.phase, sender, kind) {
             Allowance::Yes => {}
-            Allowance::WrongState => out.push(
-                rules::NOT_ALLOWED_IN_STATE,
-                "",
-                format!(
-                    "{kind} is not allowed while the session is {}",
-                    ctx.phase.label()
-                ),
-            ),
-            Allowance::WrongRole => out.push(
-                rules::NOT_ALLOWED_FOR_ROLE,
-                "",
-                format!("{kind} is not sent by a {sender:?}"),
-            ),
+            Allowance::WrongState => {
+                out.push(
+                    rules::NOT_ALLOWED_IN_STATE,
+                    path,
+                    format_args!(
+                        "{kind} is not allowed while the session is {}",
+                        ctx.phase.label()
+                    ),
+                );
+                return false;
+            }
+            Allowance::WrongRole => {
+                out.push(
+                    rules::NOT_ALLOWED_FOR_ROLE,
+                    path,
+                    format_args!("{kind} is not sent by a {sender:?}"),
+                );
+                return false;
+            }
         }
     }
 
@@ -896,27 +941,18 @@ pub(crate) fn check_envelope(
     {
         out.push(
             rules::HANDSHAKE_UNDER_CONNECT,
-            "",
+            path,
             "under S2 Connect the version is negotiated during session initiation, \
              and handshake messages are redundant",
         );
     }
-
-    if let Some(id) = message_id
-        && ctx.seen_message_ids.contains(&id)
-    {
-        out.push_related(
-            rules::DUPLICATE_MESSAGE_ID,
-            "/message_id",
-            format!("{id} has already been used on this session"),
-            [id],
-        );
-    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn a_report_is_ok_until_an_error_is_recorded() {
@@ -960,13 +996,13 @@ mod tests {
         let computed = 100.0 - (100.0 / 3.0) - (100.0 / 3.0);
         let mut out = Report::new();
         check_contiguous(
-            &[
+            [
                 NumberRange::new(0.0, third),
                 NumberRange::new(100.0 - third - computed, 100.0),
-            ],
+            ]
+            .into_iter(),
             rules::FRBC_ELEMENTS_CONTIGUOUS,
-            "bands",
-            "/elements",
+            Path::Root.child("elements"),
             &mut out,
         );
         assert!(out.is_empty(), "{out}");
@@ -974,10 +1010,9 @@ mod tests {
         // A gap of a thousandth of a unit is still a gap.
         let mut out = Report::new();
         check_contiguous(
-            &[NumberRange::new(0.0, 50.0), NumberRange::new(50.001, 100.0)],
+            [NumberRange::new(0.0, 50.0), NumberRange::new(50.001, 100.0)].into_iter(),
             rules::FRBC_ELEMENTS_CONTIGUOUS,
-            "bands",
-            "/elements",
+            Path::Root.child("elements"),
             &mut out,
         );
         assert!(out.contains(rules::FRBC_ELEMENTS_CONTIGUOUS));
@@ -987,20 +1022,18 @@ mod tests {
     fn contiguity_accepts_touching_bands_and_rejects_gaps_and_overlaps() {
         let mut out = Report::new();
         check_contiguous(
-            &[NumberRange::new(0.0, 50.0), NumberRange::new(50.0, 100.0)],
+            [NumberRange::new(0.0, 50.0), NumberRange::new(50.0, 100.0)].into_iter(),
             rules::FRBC_ELEMENTS_CONTIGUOUS,
-            "bands",
-            "/elements",
+            Path::Root.child("elements"),
             &mut out,
         );
         assert!(out.is_empty(), "{out}");
 
         let mut out = Report::new();
         check_contiguous(
-            &[NumberRange::new(0.0, 40.0), NumberRange::new(50.0, 100.0)],
+            [NumberRange::new(0.0, 40.0), NumberRange::new(50.0, 100.0)].into_iter(),
             rules::FRBC_ELEMENTS_CONTIGUOUS,
-            "bands",
-            "/elements",
+            Path::Root.child("elements"),
             &mut out,
         );
         assert!(out.contains(rules::FRBC_ELEMENTS_CONTIGUOUS));
@@ -1008,10 +1041,9 @@ mod tests {
 
         let mut out = Report::new();
         check_contiguous(
-            &[NumberRange::new(0.0, 60.0), NumberRange::new(50.0, 100.0)],
+            [NumberRange::new(0.0, 60.0), NumberRange::new(50.0, 100.0)].into_iter(),
             rules::FRBC_ELEMENTS_CONTIGUOUS,
-            "bands",
-            "/elements",
+            Path::Root.child("elements"),
             &mut out,
         );
         assert!(out.contains(rules::FRBC_ELEMENTS_CONTIGUOUS));
@@ -1019,17 +1051,20 @@ mod tests {
 
     #[test]
     fn array_bounds_come_from_the_generated_table() {
+        let check = |len: usize, out: &mut Report| {
+            bounded!(vec![(); len], "PowerForecast", "elements", Path::Root, out);
+        };
         let mut out = Report::new();
-        check_array("PowerForecast", "elements", 0, "", &mut out);
+        check(0, &mut out);
         assert!(out.contains(rules::ARRAY_BOUNDS));
         assert!(out.violations()[0].message.contains("1..=288"));
 
         let mut out = Report::new();
-        check_array("PowerForecast", "elements", 288, "", &mut out);
+        check(288, &mut out);
         assert!(out.is_empty());
 
         let mut out = Report::new();
-        check_array("PowerForecast", "elements", 289, "", &mut out);
+        check(289, &mut out);
         assert!(out.contains(rules::ARRAY_BOUNDS));
     }
 
@@ -1046,7 +1081,7 @@ mod tests {
                 ("upper_95", Some(3.0)),
                 ("upper_limit", Some(4.0)),
             ],
-            "/v",
+            Path::Root.child("v"),
             &mut out,
         );
         assert!(out.is_empty(), "{out}");
@@ -1062,7 +1097,7 @@ mod tests {
                 ("upper_95", None),
                 ("upper_limit", None),
             ],
-            "/v",
+            Path::Root.child("v"),
             &mut out,
         );
         assert!(out.contains(rules::PERCENTILE_ORDER));
@@ -1072,7 +1107,6 @@ mod tests {
     #[test]
     fn skew_is_about_the_past_and_the_horizon_is_about_the_future() {
         use crate::types::common::{PowerMeasurement, PowerValue};
-        use alloc::vec;
 
         let now: Timestamp = "2024-01-01T12:00:00Z".parse().expect("a timestamp");
         let ctx = Context {
@@ -1120,7 +1154,7 @@ mod tests {
         let mut out = Report::new();
         check_scheduled(
             "2024-06-01T00:00:00Z".parse().expect("a timestamp"),
-            "/valid_from",
+            Path::Root.child("valid_from"),
             &ctx,
             &mut out,
         );
@@ -1128,7 +1162,7 @@ mod tests {
         let mut out = Report::new();
         check_scheduled(
             "2030-01-01T00:00:00Z".parse().expect("a timestamp"),
-            "/valid_from",
+            Path::Root.child("valid_from"),
             &ctx,
             &mut out,
         );
@@ -1143,7 +1177,7 @@ mod tests {
                 CommodityQuantity::ElectricPowerL1,
                 CommodityQuantity::ElectricPower3PhaseSymmetric,
             ],
-            "/values",
+            Path::Root.child("values"),
             &mut out,
         );
         assert!(out.contains(rules::PHASE_EXCLUSIVITY));
@@ -1158,7 +1192,7 @@ mod tests {
                 CommodityQuantity::ElectricPowerL1,
                 CommodityQuantity::ElectricPowerL1,
             ],
-            "/values",
+            Path::Root.child("values"),
             &mut out,
         );
         assert!(out.contains(rules::ONE_VALUE_PER_QUANTITY));

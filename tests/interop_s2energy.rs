@@ -1,41 +1,14 @@
 //! Interoperability with `s2energy`, the official Rust crate, at the level of the wire.
 //!
-//! [`tests/connect_e2e.rs`](connect_e2e) has s2-kit on both ends of a socket, which proves
-//! self-consistency. `cargo xtask interop` puts a real peer process on the other end, which
-//! proves *behaviour* — and found three defects in the FlexiblePower example
-//! implementations doing it. This file is the third thing, and the cheapest: it links the
-//! official crate directly and asks whether the two models agree about the **bytes**.
+//! Links the official crate and checks that the two models agree about the **bytes** of
+//! every message, with every optional field set.
 //!
-//! That is a different question from either of the others, and it is the one a differential
-//! test answers well. Two independent readings of one schema — one hand-written, one
-//! `typify`-generated — either produce the same JSON or they do not, and for all 36
-//! messages with every optional field set, not for the handful a battery simulator happens
-//! to send.
+//! `s2energy` models `ID` as a `Uuid`, so it cannot read 25 of the 43 messages in the
+//! standard's own published walkthroughs (erratum E1). The count is asserted here.
 //!
-//! No container, no subprocess, no clone: a dev-dependency and `cargo test`.
-//!
-//! # What it finds
-//!
-//! `s2energy` 0.3.0 models `ID` as a `Uuid`. `S2J schemas/ID` defines it as the pattern
-//! `[a-zA-Z0-9\-_:]{2,64}`, and the standard's own worked examples use `actuator1`, `om1`
-//! and `pv1`. So the official crate cannot read **25 of the 43 messages in the standard's
-//! own published walkthroughs** — and that is asserted here as a number, because erratum
-//! E1 deserves better than a paragraph.
-//!
-//! # What it cannot reach: `v1.0.0`
-//!
-//! Only the `0.0.2-beta` profile is cross-checked here, and that is not a choice. The
-//! official crate is generated from the beta schema — it requires
-//! `DDBC.SystemDescription.present_demand_rate`, which `v1.0.0` removed, and has no
-//! `DDBC.PresentDemandStatus`, which `v1.0.0` added — and it is the only other Rust
-//! implementation there is. **Nothing implements `v1.0.0`.** So for the two messages the
-//! two tags disagree about there is no second reading to differ from, and a differential
-//! test cannot be written at all.
-//!
-//! What those two *are* checked against is the official JSON schema, by a real JSON Schema
-//! validator, in `tests/model_matches_schema.rs` — which is the only other authority that
-//! exists for them. [`the_v1_shapes_have_no_second_implementation_to_check`] says so in
-//! code, so the gap is a recorded fact rather than something a reader has to notice.
+//! It speaks only `0.0.2-beta`. The two messages that differ in `v1.0.0` are checked against
+//! the official JSON schema in `tests/model_matches_schema.rs`;
+//! [`the_v1_shapes_have_no_second_implementation_to_check`] records that.
 
 #![cfg(all(feature = "testing", feature = "uuid"))]
 #![allow(
@@ -52,17 +25,11 @@ use s2_kit::schema;
 use s2_kit::testing::every_message;
 use serde_json::Value;
 
-/// Rewrite every S2 identifier in a message to a UUID, consistently.
+/// Rewrite every S2 identifier in a message to a UUID, consistently, so that everything but
+/// `ID`'s shape is compared (erratum E1 has its own test).
 ///
-/// The point is to take `ID`'s *shape* out of the comparison so that everything else —
-/// field names, enum spellings, number formats, timestamps, the `Id` capitalisation in
-/// `DDBC.OperationMode`, the `supported_commodites` typo — is what the two crates are
-/// being judged on. Erratum E1 is tested separately and deliberately; it must not drown
-/// out every other difference.
-///
-/// Which properties are identifiers comes from the **generated** schema table
-/// ([`schema::Kind::is_id`]), not from a list of forty-odd field names somebody would have
-/// to keep in step with the standard.
+/// Which properties are identifiers comes from the generated schema table
+/// ([`schema::Kind::is_id`]).
 fn uuidify(value: &mut Value, type_name: &str, names: &mut BTreeMap<String, String>) {
     let Some(spec) = schema::type_spec(type_name) else {
         return;
@@ -139,7 +106,7 @@ fn corpus(profile: WireProfile) -> Vec<(MessageKind, Value)> {
                 d.present_demand_rate = Some(NumberRange::new(0.0, 6000.0));
             }
             let kind = message.kind();
-            let mut value: Value = serde_json::from_str(&encode(&message)).unwrap();
+            let mut value: Value = serde_json::from_str(&encode(&message).unwrap()).unwrap();
             let mut names = BTreeMap::new();
             uuidify(&mut value, kind.as_str(), &mut names);
             (kind, value)
@@ -284,7 +251,7 @@ fn this_crate_reads_back_what_the_official_crate_re_encodes() {
             Ok(ours) => {
                 // Compare as JSON: the two crates order fields differently, and field
                 // order is not part of the wire contract.
-                let ours: Value = serde_json::from_str(&encode(&ours)).unwrap();
+                let ours: Value = serde_json::from_str(&encode(&ours).unwrap()).unwrap();
                 let theirs: Value = serde_json::from_str(&round_tripped).unwrap();
                 if ours != theirs {
                     problems.push(format!("{kind}: {ours} != {theirs}"));
@@ -371,7 +338,8 @@ fn the_two_crates_agree_about_the_warts() {
     let ours = encode(&Message::from(SelectControlType {
         message_id: Id::generate(),
         control_type: ControlType::NotControllable,
-    }));
+    }))
+    .unwrap();
     assert!(ours.contains("NOT_CONTROLABLE"), "{ours}");
     serde_json::from_str::<s2energy::common::Message>(&ours)
         .expect("the official crate reads our NOT_CONTROLABLE");

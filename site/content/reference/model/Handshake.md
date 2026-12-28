@@ -1,7 +1,8 @@
 +++
 title = "Handshake"
-description = "Message sent to initialize an S2 session."
+description = "Message sent to initialize an S2 session. Handshake in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "Handshake — S2 data model"
 generated = true
 +++
 

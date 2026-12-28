@@ -2,6 +2,7 @@
 title = "DDBC.ActuatorStatus"
 description = "The DDBC.ActuatorStatus type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "DDBC.ActuatorStatus — S2 data model"
 generated = true
 +++
 

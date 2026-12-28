@@ -1,7 +1,8 @@
 +++
 title = "ID"
-description = "Unique identifier for many S2 objects."
+description = "Unique identifier for many S2 objects. ID in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "ID — S2 data model"
 generated = true
 +++
 

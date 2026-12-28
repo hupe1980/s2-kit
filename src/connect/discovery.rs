@@ -2,8 +2,8 @@
 //!
 //! `S2C §DNS-SD based discovery`: endpoints advertise `_s2connect._tcp`, with the subtype
 //! `_cem` or `_rm` for each role they host, and a TXT record that carries the URLs a
-//! pairing client needs. That is all discovery does — it produces a *candidate*, and
-//! nothing about a candidate is trustworthy until the pairing HMAC has spoken.
+//! pairing client needs. What it finds is a *candidate*: nothing about it is authenticated
+//! before pairing.
 //!
 //! ```text
 //!   _s2connect._tcp.local.                      the service
@@ -13,16 +13,8 @@
 //!        pairingUrl=https://EVSE1038.local/     where to pair (no version: the index says)
 //! ```
 //!
-//! The record model, including which TXT keys are mandatory and why both spellings of the
-//! version key are accepted, is [`proto::dnssd`](crate::connect::proto::dnssd); this
-//! module is the daemon that puts it on the wire.
-//!
-//! # Pure Rust, and why that matters here
-//!
-//! `mdns-sd` speaks mDNS itself rather than binding to Avahi or Bonjour. The alternative
-//! makes a Resource Manager's firmware depend on a system daemon that constrained Linux
-//! images routinely do not ship — and S2 Connect explicitly designs for nodes that are
-//! "purely an HTTPS client".
+//! The record model is [`proto::dnssd`](crate::connect::proto::dnssd). `mdns-sd` speaks
+//! mDNS itself, so no system daemon such as Avahi or Bonjour is needed.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -46,6 +38,15 @@ pub struct Discovered {
     pub addresses: Vec<core::net::IpAddr>,
     /// What the TXT record said.
     pub record: ServiceRecord,
+}
+
+/// What a [`Browse`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sighting {
+    /// An endpoint is there, or has changed what it says of itself.
+    Found(Discovered),
+    /// The endpoint with this instance name is gone.
+    Lost(String),
 }
 
 impl Discovered {
@@ -167,15 +168,9 @@ impl Discovery {
             .collect();
 
         // `S2C §DNS-SD based discovery`: "`_cem` and `_rm` are both used when the endpoint
-        // contains both CEM and RM nodes". `mdns-sd` cannot express that — a `ServiceInfo`
-        // holds one `Option<String>` of subtype, and the daemon keys registrations by
-        // *fullname*, which carries no subtype, so two registrations of one instance
-        // collide rather than adding a second subtype.
-        //
-        // A dual-role endpoint is therefore advertised on the **plain** service type: it
-        // stays discoverable by an unfiltered browse, its TXT record is unchanged, and
-        // `Discovered::hosts` answers `None` for "the subtype was not visible, ask
-        // `GET /v1/nodes`". Losing the filter beats losing half the audience (D44).
+        // contains both CEM and RM nodes". `mdns-sd` puts an instance under one subtype at
+        // most, so such an endpoint goes under none: an unfiltered browse finds it, and
+        // `Discovered::hosts` answers `None`.
         let subtypes = record.subtypes();
         let ty = match subtypes.as_slice() {
             [] => SERVICE_FQDN.to_string(),
@@ -215,12 +210,8 @@ impl Discovery {
 
     /// Browse for endpoints, optionally only those hosting a particular role.
     ///
-    /// Returns a channel of [`Discovered`]. Records that are not usable S2 Connect
-    /// records — a version we do not speak, no URL at all — are dropped rather than
-    /// surfaced, because there is nothing a caller could do with them.
-    ///
-    /// Browsing never ends on its own: a device that appears ten minutes from now is as
-    /// interesting as one that is there already. Drop the receiver to stop.
+    /// Records of another version of the specification, or without a URL, are left out.
+    /// It goes on until the [`Browse`] is dropped.
     pub fn browse(&self, role: Option<Role>) -> Result<Browse, Error> {
         let ty = match role {
             Some(role) => alloc::format!("{}._sub.{SERVICE_FQDN}", role.service_subtype()),
@@ -256,46 +247,51 @@ impl core::fmt::Debug for Browse {
 }
 
 impl Browse {
-    /// The next endpoint, waiting for one if necessary.
+    /// The next sighting, waiting for one if necessary.
     ///
     /// `None` when the daemon has shut down.
-    pub async fn next(&self) -> Option<Discovered> {
+    pub async fn next(&self) -> Option<Sighting> {
         loop {
             let event = self.events.recv_async().await.ok()?;
-            if let Some(found) = resolve(event) {
-                return Some(found);
+            if let Some(sighting) = sighting(event) {
+                return Some(sighting);
             }
         }
     }
 
-    /// The next endpoint, or `None` if none is waiting right now.
-    pub fn try_next(&self) -> Option<Discovered> {
-        loop {
-            let event = self.events.try_recv().ok()?;
-            if let Some(found) = resolve(event) {
-                return Some(found);
-            }
-        }
+    /// The next sighting, or `None` if none is waiting right now.
+    pub fn try_next(&self) -> Option<Sighting> {
+        core::iter::from_fn(|| self.events.try_recv().ok()).find_map(sighting)
     }
 }
 
+fn sighting(event: mdns_sd::ServiceEvent) -> Option<Sighting> {
+    match event {
+        mdns_sd::ServiceEvent::ServiceResolved(service) => resolve(&service).map(Sighting::Found),
+        mdns_sd::ServiceEvent::ServiceRemoved(_, fullname) => {
+            Some(Sighting::Lost(instance(&fullname)))
+        }
+        _ => None,
+    }
+}
+
+/// The instance name in a full name. It may contain dots itself.
+fn instance(fullname: &str) -> String {
+    fullname
+        .strip_suffix(SERVICE_FQDN)
+        .and_then(|name| name.strip_suffix('.'))
+        .unwrap_or(fullname)
+        .to_string()
+}
+
 /// Turn a resolution into a candidate, or discard it.
-fn resolve(event: mdns_sd::ServiceEvent) -> Option<Discovered> {
-    let mdns_sd::ServiceEvent::ServiceResolved(service) = event else {
-        // `ServiceFound` has no TXT record yet and `ServiceRemoved` is not a candidate.
-        return None;
-    };
-    let pairs: Vec<(String, String)> = service
-        .txt_properties
-        .iter()
-        .map(|p| (p.key().to_string(), p.val_str().to_string()))
-        .collect();
-    let borrowed: Vec<(&str, &str)> = pairs
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    // Refuses a record from a future version of the specification, and one with no URL.
-    let mut record = ServiceRecord::from_txt(borrowed)?;
+fn resolve(service: &mdns_sd::ResolvedService) -> Option<Discovered> {
+    let mut record = ServiceRecord::from_txt(
+        service
+            .txt_properties
+            .iter()
+            .map(|p| (p.key(), p.val_str())),
+    )?;
 
     // The subtype, when the resolver reported one, says which role is hosted.
     if let Some(sub) = &service.sub_ty_domain {
@@ -307,10 +303,7 @@ fn resolve(event: mdns_sd::ServiceEvent) -> Option<Discovered> {
     }
 
     Some(Discovered {
-        instance: service
-            .fullname
-            .split_once('.')
-            .map_or_else(|| service.fullname.clone(), |(name, _)| name.to_string()),
+        instance: instance(&service.fullname),
         host: service.host.trim_end_matches('.').to_string(),
         port: service.port,
         addresses: service
@@ -328,16 +321,8 @@ mod tests {
 
     #[test]
     fn two_subtypes_cannot_share_one_instance_and_that_is_why_we_do_not_try() {
-        // `S2C §DNS-SD based discovery` requires a dual-role endpoint to advertise both
-        // `_cem` and `_rm`. `mdns-sd` cannot: its registrations are keyed by *fullname*,
-        // and a fullname is `<instance>.<service>.<domain>` with no subtype in it. So
-        // registering one instance twice does not advertise two subtypes — the second
-        // silently replaces the first, and the endpoint is discoverable under whichever
-        // role came last.
-        //
-        // This is asserted against the library rather than remembered in a comment,
-        // because the day `mdns-sd` grows multi-subtype support is the day this test
-        // fails and the workaround in `advertise` can go.
+        // When `mdns-sd` learns to do it this fails, and the workaround in `advertise` can
+        // go: two registrations collide on the full name, which has no subtype in it.
         let of = |sub: &str| {
             mdns_sd::ServiceInfo::new(
                 &alloc::format!("{sub}._sub.{SERVICE_FQDN}"),
@@ -361,6 +346,15 @@ mod tests {
             rm.get_fullname(),
             "…that collide on the key the daemon stores them under"
         );
+    }
+
+    #[test]
+    fn an_instance_name_may_contain_dots() {
+        let full = |name: &str| alloc::format!("{name}.{SERVICE_FQDN}");
+        assert_eq!(instance(&full("EVSE1038")), "EVSE1038");
+        assert_eq!(instance(&full("Acme v2.1 (garage)")), "Acme v2.1 (garage)");
+        let removed = mdns_sd::ServiceEvent::ServiceRemoved(SERVICE_FQDN.into(), full("a.b"));
+        assert_eq!(sighting(removed), Some(Sighting::Lost("a.b".into())));
     }
 
     fn record() -> ServiceRecord {

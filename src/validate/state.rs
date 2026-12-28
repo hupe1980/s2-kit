@@ -40,9 +40,7 @@ impl Allowance {
 /// has one more: `S2J messages/Handshake` is exchanged first, and until it is, the two
 /// sides have not agreed which schema the next message is to be read against.
 ///
-/// [`Negotiating`](Self::Negotiating) is that row. Leaving it out is what lets a
-/// `PowerMeasurement` sent before the handshake — a message whose *version* nobody has
-/// agreed — pass a check named after the state it is not in.
+/// [`Negotiating`](Self::Negotiating) is that row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Phase {
     /// Before the handshake has completed, on a session that has one.

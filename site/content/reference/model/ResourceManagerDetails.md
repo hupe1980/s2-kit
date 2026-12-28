@@ -1,7 +1,8 @@
 +++
 title = "ResourceManagerDetails"
-description = "Describes various properties of an RM."
+description = "Describes various properties of an RM. ResourceManagerDetails in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "ResourceManagerDetails — S2 data model"
 generated = true
 +++
 

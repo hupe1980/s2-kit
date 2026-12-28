@@ -2,6 +2,7 @@
 title = "FRBC.StorageStatus"
 description = "The FRBC.StorageStatus type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "FRBC.StorageStatus — S2 data model"
 generated = true
 +++
 

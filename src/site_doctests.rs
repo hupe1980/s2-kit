@@ -70,9 +70,9 @@ struct site_content_docs_getting_started_md_0;
 /// let mut c = Conversation::battery();
 /// c.open();
 ///
-/// // Every message that crossed, except the acknowledgements, earned exactly one.
-/// let sent = c.transcript().iter().filter(|e| e.kind != MessageKind::ReceptionStatus).count();
-/// let acks = c.transcript().iter().filter(|e| e.kind == MessageKind::ReceptionStatus).count();
+/// // Every message is acknowledged exactly once.
+/// let sent = c.transcript().iter().filter(|e| e.kind != Some(MessageKind::ReceptionStatus)).count();
+/// let acks = c.transcript().iter().filter(|e| e.kind == Some(MessageKind::ReceptionStatus)).count();
 /// assert_eq!(sent, acks);
 /// ```
 #[cfg(feature = "testing")]
@@ -112,23 +112,32 @@ struct site_content_docs_getting_started_md_2;
 ///
 /// ```
 /// use s2_kit::prelude::*;
-/// use s2_kit::session::SessionSet;
 ///
-/// let mut fleet: SessionSet<String, CemSession> = SessionSet::new();
-/// fleet.insert("battery".into(), CemSession::new(CemConfig::default()));
-/// fleet.insert("heatpump".into(), CemSession::new(CemConfig::default()));
-/// fleet.open_all(Timestamp::now());
-///
-/// // One deadline for the whole fleet, and one sweep that serves every session due.
-/// if let Some(deadline) = fleet.poll_timeout() {
-///     fleet.handle_timeout(deadline);
-/// }
-/// // The key is cloned, so a drain can be acted on: write the frame to the socket you
-/// // look up by that key, or close the session that just emitted it.
-/// for (device, out) in fleet.drain_transmit() {
-///     let _ = fleet.get_mut(&device);
-///     let _ = out;
-/// }
+/// let mut cem = CemSession::new(CemConfig::default());
+/// cem.set_inbound_policy(|message: &Message| {
+///     let busy = matches!(message, Message::PowerForecast(_));
+///     busy.then(|| Refusal::Temporary("storage is busy".into()))
+/// });
 /// ```
 #[allow(non_snake_case, dead_code)]
 struct site_content_docs_sessions_md_0;
+
+/// From [`site/content/docs/sessions.md`], block 1.
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use s2_kit::prelude::*;
+///
+/// let mut fleet: BTreeMap<&str, CemSession> = BTreeMap::new();
+/// fleet.insert("battery", CemSession::new(CemConfig::default()));
+/// fleet.insert("heat pump", CemSession::new(CemConfig::default()));
+///
+/// let now = Timestamp::now();
+/// for session in fleet.values_mut() {
+///     session.open(now);
+/// }
+/// let next_wake = fleet.values().filter_map(CemSession::poll_timeout).min();
+/// assert!(next_wake.is_some_and(|at| at > now));
+/// ```
+#[allow(non_snake_case, dead_code)]
+struct site_content_docs_sessions_md_1;

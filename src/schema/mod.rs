@@ -4,22 +4,20 @@
 //! `cargo xtask gen-schema-table`: every object type, its properties in schema order,
 //! which of them are required, and the bounds on every array. Two things use it.
 //!
-//! * **Lenient decoding.** A proxy or analyzer has to forward a message it would refuse
-//!   to send, so [`prune_unknown`] strips properties the schema does not define and
-//!   reports them, instead of failing the whole message.
-//! * **Cardinality rules.** `maxItems` is on more than forty arrays; transcribing those
-//!   numbers into the validator by hand would be forty chances to get one wrong.
+//! * **Lenient decoding.** [`prune_unknown`] strips properties the schema does not define
+//!   and reports them, instead of failing the whole message.
+//! * **Cardinality rules.** The `maxItems` of every array comes from here.
 //!
-//! The full schema files are vendored under `schema/s2-json/` and used by the tests,
-//! which check the hand-written Rust types against them in both directions. They are not
-//! embedded in the library: a table of names and bounds is a few kilobytes, and the
-//! schemas are three hundred.
+//! The schema files are vendored under `schema/s2-json/`. The tests check the Rust types
+//! against them in both directions; the library does not embed them.
 
+mod path;
 mod table;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub use path::Path;
 pub use table::{BETA_TYPES, TYPES};
 
 use crate::types::WireProfile;
@@ -155,106 +153,112 @@ pub fn message_spec(message_type: &str) -> Option<&'static TypeSpec> {
     TYPES.iter().find(|t| t.message_type == Some(message_type))
 }
 
-/// Every message type the vendored schemas define.
-pub fn message_types() -> impl Iterator<Item = &'static str> {
-    TYPES.iter().filter_map(|t| t.message_type)
+/// The bounds of an array the schema defines.
+///
+/// For `const` evaluation, where a misspelt name is a compile error rather than a check
+/// that silently never runs.
+#[allow(clippy::panic, clippy::indexing_slicing)] // both are compile errors in a const
+pub(crate) const fn array_bounds(type_name: &str, property: &str) -> ArrayBounds {
+    let mut i = 0;
+    while i < TYPES.len() {
+        if same(TYPES[i].name, type_name) {
+            let properties = TYPES[i].properties;
+            let mut j = 0;
+            while j < properties.len() {
+                if same(properties[j].name, property)
+                    && let Some(bounds) = properties[j].kind.bounds()
+                {
+                    return bounds;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    panic!("the schema defines no such array")
 }
 
-/// How deep [`prune_unknown`] will walk.
-///
-/// The schema's own deepest path is
-/// `PPBC.PowerProfileDefinition → container → sequence → element → value`, five levels.
-/// Twice that is room for a schema that grows and a bound that does not depend on a value
-/// a peer chose: the walk is driven by the *schema*, but the value decides how many array
-/// elements each level has, and a recursion whose depth nothing states is a recursion
-/// nobody has checked.
-pub const MAX_PRUNE_DEPTH: usize = 16;
+#[allow(clippy::indexing_slicing)] // only evaluated at compile time
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
-/// Removes properties the schema does not define, recursively, reporting each.
+/// Removes properties the schema does not define, recursively, naming each in `removed`
+/// as a JSON pointer.
 ///
-/// This is what `Strictness::Lenient` does before decoding. It is deliberately *not* a
-/// validator: it removes what the types cannot represent and leaves everything else —
-/// including values that are out of range — for [`crate::validate`] to judge and report.
-///
-/// Returns the number of properties removed. Each is named in `removed` as a JSON
-/// pointer, so a proxy can tell its operator exactly what it dropped. Below
-/// [`MAX_PRUNE_DEPTH`] nothing is pruned and nothing is reported: the typed decode that
-/// follows refuses the message anyway, so the only thing a deeper walk buys is a deeper
-/// stack.
+/// This is what `Strictness::Lenient` does before decoding. It is not a validator: values
+/// that are out of range stay, for [`crate::validate`] to report.
 pub fn prune_unknown(
     value: &mut serde_json::Value,
     type_name: &str,
     profile: WireProfile,
     removed: &mut Vec<String>,
-) -> usize {
-    prune_at(value, type_name, profile, "", removed, MAX_PRUNE_DEPTH)
+) {
+    prune_at(value, type_name, profile, Path::Root, removed);
 }
 
+// The recursion follows the schema, which has no cycles, so a peer cannot deepen it.
 fn prune_at(
     value: &mut serde_json::Value,
     type_name: &str,
     profile: WireProfile,
-    path: &str,
+    path: Path<'_>,
     removed: &mut Vec<String>,
-    depth: usize,
-) -> usize {
-    let Some(depth) = depth.checked_sub(1) else {
-        return 0;
-    };
+) {
     let Some(spec) = type_spec_in(profile, type_name) else {
-        return 0;
+        return;
     };
     let Some(object) = value.as_object_mut() else {
-        return 0;
+        return;
     };
 
-    let mut count = 0;
-    let unknown: Vec<String> = object
-        .keys()
-        .filter(|k| k.as_str() != "message_type" && spec.property(k).is_none())
-        .cloned()
-        .collect();
-    for key in unknown {
-        removed.push(alloc::format!("{path}/{key}"));
-        object.remove(&key);
-        count += 1;
-    }
+    object.retain(|key, _| {
+        let known = key == "message_type" || spec.property(key).is_some();
+        if !known {
+            removed.push(path.child(key).to_string());
+        }
+        known
+    });
 
     for property in spec.properties {
         let Some(child) = object.get_mut(property.name) else {
             continue;
         };
-        let child_path = alloc::format!("{path}/{}", property.name);
+        let child_path = path.child(property.name);
         match property.kind {
-            Kind::Object(inner) => {
-                count += prune_at(child, inner, profile, &child_path, removed, depth);
-            }
+            Kind::Object(inner) => prune_at(child, inner, profile, child_path, removed),
             Kind::ObjectArray(inner, _) => {
-                if let Some(items) = child.as_array_mut() {
-                    for (i, item) in items.iter_mut().enumerate() {
-                        let item_path = alloc::format!("{child_path}/{i}");
-                        count += prune_at(item, inner, profile, &item_path, removed, depth);
-                    }
+                for (i, item) in child.as_array_mut().into_iter().flatten().enumerate() {
+                    prune_at(item, inner, profile, child_path.index(i), removed);
                 }
             }
             Kind::Scalar | Kind::Id | Kind::ScalarArray(_) | Kind::IdArray(_) => {}
         }
     }
-    count
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message::MessageKind;
-    use alloc::string::ToString;
 
     #[test]
     fn the_table_covers_every_message_the_crate_claims() {
         // The generated table comes from the vendored schema directory; MessageKind is
         // hand-written. If they disagree, one of them is wrong — which is the whole
         // point of generating the table rather than trusting the enum.
-        let mut from_schema: Vec<&str> = message_types().collect();
+        let mut from_schema: Vec<&str> = TYPES.iter().filter_map(|t| t.message_type).collect();
         from_schema.sort_unstable();
         let mut from_rust: Vec<&str> = MessageKind::ALL.iter().map(|k| k.as_str()).collect();
         from_rust.sort_unstable();
@@ -306,13 +310,12 @@ mod tests {
 
         let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
         let mut removed = Vec::new();
-        let n = prune_unknown(
+        prune_unknown(
             &mut value,
             "DDBC.SystemDescription",
             WireProfile::V0_0_2Beta,
             &mut removed,
         );
-        assert_eq!(n, 1, "only the vendor extension should go");
         assert_eq!(removed, alloc::vec!["/vendor".to_string()]);
         assert!(value.get("present_demand_rate").is_some());
 
@@ -398,13 +401,12 @@ mod tests {
         )
         .unwrap();
         let mut removed = Vec::new();
-        let n = prune_unknown(
+        prune_unknown(
             &mut value,
             "FRBC.ActuatorStatus",
             WireProfile::V1_0_0,
             &mut removed,
         );
-        assert_eq!(n, 1);
         assert_eq!(removed, alloc::vec!["/vendor_extension".to_string()]);
         assert!(value.get("vendor_extension").is_none());
         assert!(value.get("operation_mode_factor").is_some());
@@ -412,12 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_stops_at_a_depth_a_peer_did_not_choose() {
-        // The schema's deepest real path is five levels, so the cap never fires on a
-        // legitimate message — this asserts it exists rather than that it bites.
-        const { assert!(MAX_PRUNE_DEPTH > 8) };
-
-        // A nested value as deep as the schema allows is still pruned all the way down.
+    fn pruning_reaches_the_deepest_level_of_the_schema() {
         let mut value: serde_json::Value = serde_json::from_str(
             r#"{
                 "message_type": "PPBC.PowerProfileDefinition",
@@ -436,14 +433,11 @@ mod tests {
         )
         .unwrap();
         let mut removed = Vec::new();
-        assert_eq!(
-            prune_unknown(
-                &mut value,
-                "PPBC.PowerProfileDefinition",
-                WireProfile::V1_0_0,
-                &mut removed
-            ),
-            1
+        prune_unknown(
+            &mut value,
+            "PPBC.PowerProfileDefinition",
+            WireProfile::V1_0_0,
+            &mut removed,
         );
         assert_eq!(
             removed,
@@ -478,13 +472,13 @@ mod tests {
         )
         .unwrap();
         let mut removed = Vec::new();
-        let n = prune_unknown(
+        prune_unknown(
             &mut value,
             "FRBC.SystemDescription",
             WireProfile::V1_0_0,
             &mut removed,
         );
-        assert_eq!(n, 3, "{removed:?}");
+        assert_eq!(removed.len(), 3, "{removed:?}");
         removed.sort();
         assert_eq!(
             removed,
@@ -494,5 +488,18 @@ mod tests {
                 "/storage/fill_level_range/hidden".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_pruned_key_is_named_as_a_json_pointer() {
+        let mut value = serde_json::json!({ "message_id": "m1", "a/b~c": 1 });
+        let mut removed = Vec::new();
+        prune_unknown(
+            &mut value,
+            "FRBC.StorageStatus",
+            WireProfile::V1_0_0,
+            &mut removed,
+        );
+        assert_eq!(removed, ["/a~1b~0c"]);
     }
 }

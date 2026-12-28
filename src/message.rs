@@ -4,9 +4,7 @@
 //! with one exception, a `message_id`; the exception is `ReceptionStatus`, which names
 //! the message it is about instead and is never itself acknowledged.
 //!
-//! [`MessageKind`] is the same set without the payloads: a fieldless `Copy` enum that is
-//! the key of the session state table, the unit of the allowed-message rules, and what a
-//! log line should carry.
+//! [`MessageKind`] is the same set without the payloads.
 
 use alloc::boxed::Box;
 use serde::{Deserialize, Serialize};
@@ -426,8 +424,8 @@ impl MessageKind {
             _ if self.is_instruction() => Some(Role::Cem),
             // RevokeObject is listed only in the RM column of the state table, but
             // `RevokableObjects` contains every instruction type, which only a CEM
-            // sends (erratum E6). Both roles may send it; the
-            // object-type mismatch is a warning rule instead.
+            // sends (erratum E6). Both roles may send it,
+            // each for its own objects, which `S2-REV-001` checks.
             K::SessionRequest | K::ReceptionStatus | K::Handshake | K::RevokeObject => None,
             _ => Some(Role::Rm),
         }
@@ -655,7 +653,7 @@ impl Message {
 }
 
 /// A deserializer that hides the `message_type` key of the object it reads.
-mod skip_tag {
+pub(crate) mod skip_tag {
     use alloc::string::String;
     use core::fmt;
     use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -686,20 +684,21 @@ mod skip_tag {
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
-            self.0.visit_map(Skipping(map))
+            self.0.visit_map(Skipping(map, false))
         }
     }
 
-    struct Skipping<A>(A);
+    /// The map, and whether its `message_type` has gone by.
+    struct Skipping<A>(A, bool);
 
     /// A key, borrowed from the input where it had no escapes.
-    enum Key<'de> {
+    pub(crate) enum Key<'de> {
         Borrowed(&'de str),
         Owned(String),
     }
 
     impl Key<'_> {
-        fn as_str(&self) -> &str {
+        pub(crate) fn as_str(&self) -> &str {
             match self {
                 Key::Borrowed(s) => s,
                 Key::Owned(s) => s,
@@ -707,7 +706,7 @@ mod skip_tag {
         }
     }
 
-    struct KeySeed;
+    pub(crate) struct KeySeed;
 
     impl<'de> DeserializeSeed<'de> for KeySeed {
         type Value = Key<'de>;
@@ -741,6 +740,9 @@ mod skip_tag {
                     return Ok(None);
                 };
                 if key.as_str() == "message_type" {
+                    if core::mem::replace(&mut self.1, true) {
+                        return Err(de::Error::duplicate_field("message_type"));
+                    }
                     self.0.next_value::<IgnoredAny>()?;
                     continue;
                 }

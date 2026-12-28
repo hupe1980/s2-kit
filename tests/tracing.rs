@@ -10,26 +10,28 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use s2_kit::io::{Driver, Error, TextTransport};
+use s2_kit::io::{Driver, Error, Received, TextTransport};
 use s2_kit::prelude::*;
 
 /// A transport that plays a script and then waits for ever.
 struct Scripted(VecDeque<String>);
 
+// The trait is async; a transport that drops what it is given is not.
+#[allow(clippy::unused_async_trait_impl)]
 impl TextTransport for Scripted {
-    async fn send_text(&mut self, _text: String) -> Result<(), Error> {
-        tokio::task::yield_now().await;
+    async fn send_text(&mut self, _text: &str) -> Result<(), Error> {
         Ok(())
     }
-    async fn recv_text(&mut self) -> Result<Option<String>, Error> {
-        if let Some(text) = self.0.pop_front() {
-            return Ok(Some(text));
+    async fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Option<Received>, Error> {
+        match self.0.pop_front() {
+            Some(text) => Ok(Some(Received::Text(text))),
+            None => std::future::pending().await,
         }
-        std::future::pending::<()>().await;
-        unreachable!()
     }
     async fn ping(&mut self) -> Result<(), Error> {
-        tokio::task::yield_now().await;
         Ok(())
     }
     async fn close(&mut self) {}
@@ -91,7 +93,7 @@ async fn a_refusal_is_traceable_to_its_exchange_and_never_logs_the_payload() {
             version = tracing::field::Empty,
         ));
     for _ in 0..3 {
-        driver.step(&mut rm).await.unwrap();
+        driver.step(&mut rm).await;
     }
 
     let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();

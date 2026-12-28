@@ -1,7 +1,8 @@
 +++
 title = "PowerForecast"
-description = "Forecast of the power values for a future period of time."
+description = "Forecast of the power values for a future period of time. PowerForecast in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "PowerForecast — S2 data model"
 generated = true
 +++
 

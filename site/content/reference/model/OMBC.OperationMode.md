@@ -2,6 +2,7 @@
 title = "OMBC.OperationMode"
 description = "The OMBC.OperationMode type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "OMBC.OperationMode — S2 data model"
 generated = true
 +++
 

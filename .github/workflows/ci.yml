@@ -53,7 +53,7 @@ jobs:
       - run: >
           cargo test --all-features --features serde_json/arbitrary_precision
           --lib --test official_examples --test properties --test conversations
-          --test model_matches_schema
+          --test model_matches_schema --test hostile --test rule_coverage
 
   # The engines are meant to run on a controller with no operating system. A crate that
   # only claims `no_std` is a crate that is not `no_std`, so we build for a target that
@@ -104,6 +104,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-features --all-targets
       - run: cargo clippy --no-default-features
+      # The fuzz targets are a workspace of their own, and run locally. They must compile.
+      - run: cargo check --manifest-path fuzz/Cargo.toml
       # A requirement id (SR-, FR-, CR-, SC- and three digits) names an unpublished spec.
       - name: No planning ids in the published tree
         run: |
@@ -124,19 +126,20 @@ jobs:
 
   # The TLS provider is a feature, and an alternative nobody builds is an alternative that
   # has already broken. This runs the whole S2 Connect end-to-end suite — real TLS on
-  # loopback, real certificates — against `aws-lc-rs` instead of the default `ring`, and
+  # loopback, real certificates — against `ring` instead of the default `aws-lc-rs`, and
   # asserts that each build carries exactly one crypto provider rather than both.
   tls-provider:
-    name: TLS provider (aws-lc-rs)
+    name: TLS provider (ring)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test with aws-lc-rs
+      # The other jobs test the default, aws-lc-rs.
+      - name: Test with ring
         run: >
           cargo test --no-default-features
-          --features std,uuid,testing,connect-client,connect-server,tls-aws-lc-rs
+          --features std,uuid,testing,connect-client,connect-server,tls-ring
       - name: Exactly one provider per build
         run: |
           set -eu
@@ -157,15 +160,15 @@ jobs:
           check std,uuid,connect-client,connect-server,tls-ring ring aws-lc-rs
           check std,uuid,connect-client,connect-server,tls-aws-lc-rs aws-lc-rs ring
           # `tokio` alone is a TLS build too: the WebSocket driver dials `wss://`, and
-          # `rustls?/ring` reaches it only because `tokio` activates `dep:rustls` (D52).
+          # the provider features reach it only because `tokio` activates `dep:rustls`.
           check std,uuid,tokio,tls-ring ring aws-lc-rs
           check std,uuid,tokio,tls-aws-lc-rs aws-lc-rs ring
           # And the other direction: a plain dependency pulls no TLS at all.
           for absent in rustls ring aws-lc-rs; do
-            ! has std,uuid,tls-ring "$absent" \
+            ! has std,uuid,tls-aws-lc-rs "$absent" \
               || { echo "::error::$absent linked into a default build"; exit 1; }
           done
-          echo "std,uuid,tls-ring -> no TLS stack"
+          echo "std,uuid,tls-aws-lc-rs -> no TLS stack"
 
   # Principle VIII: a break is said out loud. Before 1.0 a minor bump may break the API,
   # so this fails only on a break the version number does not announce — the CHANGELOG
@@ -230,17 +233,9 @@ jobs:
             exit 1
           fi
 
-  # Interoperability: this crate's CEM against Resource Managers nobody here wrote.
-  #
-  # Every other job in this file has s2-kit on both ends, which proves self-consistency and
-  # nothing about interoperating. This one builds the FlexiblePower **example
-  # implementations** from source and runs a real conversation over a real socket against
-  # each. The expected outcome of every row is recorded in `xtask`, so the job goes red for
-  # exactly two things: this crate regressing, and a peer being fixed upstream.
-  #
-  # No container runtime: the peers are Rust and their own Dockerfiles are
-  # `FROM rust:… RUN cargo build`, so `cargo` does the same work without a daemon that
-  # GitHub's macOS and Windows runners do not have.
+  # Interoperability: this crate's CEM against the FlexiblePower example Resource Managers,
+  # built from source, over a real socket. The expected outcome of every row is recorded in
+  # `xtask`, so the job goes red when this crate regresses or a peer is fixed upstream.
   interop:
     name: interop against the official example implementations
     runs-on: ubuntu-latest
@@ -274,7 +269,7 @@ jobs:
       - run: cargo run --example connect_pair --all-features
       # `interop_cem` is deliberately absent: it is a *server* that waits for a peer to
       # dial it, and the `interop` job above is what supplies one.
-      - run: cargo build --example interop_cem --features connect-server,tokio
+      - run: cargo build --example interop_cem --features tokio
 
   # The website must build, and its internal links must resolve. `zola check` also walks
   # external links, which makes it a slow and flaky gate — so the build is the gate and
@@ -298,6 +293,11 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+      # The fuzz targets are their own workspace with their own lockfile.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+          manifest-path: fuzz/Cargo.toml
 
   # `-D warnings` hides nothing, but a panic hidden behind a rare branch does. Miri is
   # not useful here (the crate forbids unsafe), so the coverage gate is the one that

@@ -2,6 +2,7 @@
 title = "FRBC.Instruction"
 description = "The FRBC.Instruction type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "FRBC.Instruction — S2 data model"
 generated = true
 +++
 

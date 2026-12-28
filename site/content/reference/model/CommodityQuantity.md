@@ -1,7 +1,8 @@
 +++
 title = "CommodityQuantity"
-description = "Specifies the commodity and quantity a value is describing."
+description = "Specifies the commodity and quantity a value is describing. CommodityQuantity in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "CommodityQuantity — S2 data model"
 generated = true
 +++
 

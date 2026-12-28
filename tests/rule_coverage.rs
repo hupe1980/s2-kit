@@ -1,9 +1,7 @@
 //! Every rule in the catalogue has a case that fires it.
 //!
-//! A rule without a test does not compile the table. This is
-//! that test. It enumerates [`rules::RULES`] and requires a triggering case for each, so
-//! a rule cannot be added to the catalogue — and cited in `docs/RULES.md` as though the
-//! crate enforced it — without one.
+//! It enumerates [`rules::RULES`] and requires a triggering case for each, so a rule
+//! cannot be published in the catalogue without one.
 //!
 //! It also checks the converse: that each case fires the rule it claims to, and that no
 //! case fires an *error* the standard does not actually require.
@@ -248,6 +246,19 @@ fn ddbc_instruction(actuator: &str, mode: &str) -> ddbc::Instruction {
     }
 }
 
+fn not_scheduled(profile: &str, container: &str) -> ppbc::PowerProfileStatus {
+    ppbc::PowerProfileStatus {
+        message_id: id("m1"),
+        sequence_container_status: vec![ppbc::PowerSequenceContainerStatus {
+            power_profile_id: id(profile),
+            sequence_container_id: id(container),
+            selected_sequence_id: None,
+            progress: None,
+            status: ppbc::PowerSequenceStatus::NotScheduled,
+        }],
+    }
+}
+
 // --- the cases --------------------------------------------------------------
 
 /// One case per rule: the rule it should fire, and the report from a message built to
@@ -263,6 +274,11 @@ fn cases() -> Vec<(RuleId, Report)> {
     let abnormal_constraints = [pebc_constraints(true)];
     let profiles = [ppbc_profile(false)];
     let interruptible = [ppbc_profile(true)];
+    let interruptible_ctx = Context {
+        ppbc_profiles: Some(&interruptible),
+        ..Context::empty()
+    };
+
     let details = details();
 
     let frbc_ctx = Context {
@@ -334,19 +350,6 @@ fn cases() -> Vec<(RuleId, Report)> {
                 values: vec![],
             }),
         ),
-        (rules::DUPLICATE_MESSAGE_ID, {
-            let seen = [id("m1")];
-            with(
-                frbc::StorageStatus {
-                    message_id: id("m1"),
-                    present_fill_level: 50.0,
-                },
-                &Context {
-                    seen_message_ids: &seen,
-                    ..Context::empty()
-                },
-            )
-        }),
         (
             rules::TIMESTAMP_SKEW,
             with(
@@ -511,7 +514,7 @@ fn cases() -> Vec<(RuleId, Report)> {
             with(
                 frbc_instruction("om1", 0.5),
                 &Context {
-                    instructions: &instructions,
+                    instructions: Some(&instructions),
                     ..Context::empty()
                 },
             )
@@ -526,7 +529,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     timestamp: now(),
                 },
                 &Context {
-                    instructions: &instructions,
+                    instructions: Some(&instructions),
                     ..Context::empty()
                 },
             )
@@ -541,7 +544,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     timestamp: now(),
                 },
                 &Context {
-                    instruction_statuses: &statuses,
+                    instruction_statuses: Some(&statuses),
                     ..Context::empty()
                 },
             )
@@ -589,8 +592,8 @@ fn cases() -> Vec<(RuleId, Report)> {
                 frbc_instruction("om1", 0.5),
                 &Context {
                     frbc: Some(&system),
-                    active_modes: &active,
-                    timers: &timers,
+                    active_modes: Some(&active),
+                    timers: Some(&timers),
                     now: Some(now()),
                     ..Context::empty()
                 },
@@ -609,7 +612,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                 frbc_instruction("om1", 0.5),
                 &Context {
                     frbc: Some(&system),
-                    active_modes: &active,
+                    active_modes: Some(&active),
                     now: Some(now()),
                     ..Context::empty()
                 },
@@ -640,7 +643,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     object_id: id("x1"),
                 },
                 &Context {
-                    published: &published,
+                    published: Some(&published),
                     ..Context::empty()
                 },
             )
@@ -717,6 +720,44 @@ fn cases() -> Vec<(RuleId, Report)> {
                 &frbc_ctx,
             ),
         ),
+        (
+            rules::PEBC_NOT_IN_FORCE,
+            with(
+                pebc::Instruction {
+                    execution_time: at("2024-01-01T11:00:00Z"),
+                    ..pebc_instruction(-1000.0)
+                },
+                &Context {
+                    pebc_constraints: Some(&constraints),
+                    now: Some(at("2024-01-01T11:00:00Z")),
+                    ..Context::empty()
+                },
+            ),
+        ),
+        (
+            rules::PPBC_STATUS_UNKNOWN_OBJECT,
+            with(not_scheduled("p1", "other"), &interruptible_ctx),
+        ),
+        (
+            rules::PPBC_STATUS_UNKNOWN_PROFILE,
+            with(not_scheduled("other", "c1"), &interruptible_ctx),
+        ),
+        (rules::TRANSITION_TIME_MISSING, {
+            let active = [(Id::NIL, id("om0"))];
+            with(
+                ombc::Status {
+                    message_id: id("m1"),
+                    active_operation_mode_id: id("om1"),
+                    operation_mode_factor: 0.0,
+                    previous_operation_mode_id: Some(id("om0")),
+                    transition_timestamp: None,
+                },
+                &Context {
+                    active_modes: Some(&active),
+                    ..Context::empty()
+                },
+            )
+        }),
         (rules::PREVIOUS_MODE_MISSING, {
             // `a1` has reported before — that is what `active_modes` records — so this
             // status is not its first and must name the mode it came from. A second
@@ -733,7 +774,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     transition_timestamp: None,
                 },
                 &Context {
-                    active_modes: &active,
+                    active_modes: Some(&active),
                     ..Context::empty()
                 },
             )
@@ -843,7 +884,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     ..pebc_instruction(-1000.0)
                 },
                 &Context {
-                    pebc_constraints: &constraints,
+                    pebc_constraints: Some(&constraints),
                     ..Context::empty()
                 },
             ),
@@ -853,7 +894,7 @@ fn cases() -> Vec<(RuleId, Report)> {
             with(
                 pebc_instruction(-9000.0),
                 &Context {
-                    pebc_constraints: &constraints,
+                    pebc_constraints: Some(&constraints),
                     ..Context::empty()
                 },
             ),
@@ -892,7 +933,7 @@ fn cases() -> Vec<(RuleId, Report)> {
                     abnormal_condition: false,
                 },
                 &Context {
-                    ppbc_profiles: &profiles,
+                    ppbc_profiles: Some(&profiles),
                     ..Context::empty()
                 },
             ),
@@ -910,29 +951,14 @@ fn cases() -> Vec<(RuleId, Report)> {
                     abnormal_condition: false,
                 },
                 &Context {
-                    ppbc_profiles: &profiles,
+                    ppbc_profiles: Some(&profiles),
                     ..Context::empty()
                 },
             ),
         ),
         (
             rules::PPBC_STATUS_COVERAGE,
-            with(
-                ppbc::PowerProfileStatus {
-                    message_id: id("m1"),
-                    sequence_container_status: vec![ppbc::PowerSequenceContainerStatus {
-                        power_profile_id: id("p1"),
-                        sequence_container_id: id("other"),
-                        selected_sequence_id: None,
-                        progress: None,
-                        status: ppbc::PowerSequenceStatus::NotScheduled,
-                    }],
-                },
-                &Context {
-                    ppbc_profiles: &interruptible,
-                    ..Context::empty()
-                },
-            ),
+            with(not_scheduled("p1", "other"), &interruptible_ctx),
         ),
         (
             rules::PPBC_PROGRESS,
@@ -1069,7 +1095,7 @@ fn cases() -> Vec<(RuleId, Report)> {
             with(
                 pebc_instruction(-1000.0),
                 &Context {
-                    pebc_constraints: &abnormal_constraints,
+                    pebc_constraints: Some(&abnormal_constraints),
                     ..Context::empty()
                 },
             ),
@@ -1136,12 +1162,11 @@ fn engine_cases() -> Vec<(RuleId, Report)> {
         now(),
     );
     while rm.poll_event().is_some() {}
-    rm.set_inbound_policy(Box::new(|_: &Message| {
-        Some((
-            ReceptionStatusValues::TemporaryError,
+    rm.set_inbound_policy(|_| {
+        Some(s2_kit::session::Refusal::Temporary(
             "the device is not reachable right now".to_string(),
         ))
-    }));
+    });
     let refused = rm.handle_text(
         r#"{"message_type":"SelectControlType","message_id":"m9","control_type":"NO_SELECTION"}"#,
         now(),
@@ -1155,6 +1180,22 @@ fn engine_cases() -> Vec<(RuleId, Report)> {
         })
         .expect("a refusal is an event");
     out.push((rules::APPLICATION_REFUSED, report));
+
+    // A property written as `null`.
+    let decoded = s2_kit::codec::decode_with(
+        r#"{"message_type":"SessionRequest","message_id":"m1","request":"TERMINATE",
+            "diagnostic_label":null}"#,
+        &s2_kit::codec::DecodeOptions::default(),
+    )
+    .unwrap();
+    out.push((rules::EXPLICIT_NULL, decoded.warnings()));
+
+    // The same identifier twice.
+    let mut analyzer = s2_kit::session::Analyzer::new();
+    let request = r#"{"message_type":"SessionRequest","message_id":"m1","request":"TERMINATE"}"#;
+    analyzer.observe(EnergyManagementRole::Rm, request, now());
+    let again = analyzer.observe(EnergyManagementRole::Rm, request, now());
+    out.push((rules::DUPLICATE_MESSAGE_ID, again.report));
 
     out
 }
@@ -1185,18 +1226,8 @@ fn every_case_fires_the_rule_it_claims_to() {
     }
 }
 
-/// The previous-mode rule is scoped to the actuator, not to the session.
-///
-/// `S2J messages/FRBC.ActuatorStatus.previous_operation_mode_id`: mandatory "unless the
-/// active FRBC.OperationMode is the first ... the Resource Manager is aware of" — which is
-/// a fact about one actuator, and a system may describe ten.
-/// A resource may play several roles for one commodity, and saying so is not a defect.
-///
-/// `roles` is capped at `maxItems: 3`; there are three `RoleType`s and four
-/// `Commodity`s, so the cap counts role types (erratum E30). A battery is a store, a
-/// load and a generator for electricity, and a CEM told only `ENERGY_STORAGE` has not
-/// been told it can be curtailed or shed. `S2-RMD-003` reports the repeated
-/// `(role, commodity)` pair and nothing else.
+/// A battery is a store, a load and a generator for electricity (erratum E30). `S2-RMD-003`
+/// reports a repeated `(role, commodity)` pair and nothing else.
 #[test]
 fn several_roles_for_one_commodity_are_fine() {
     let battery = ResourceManagerDetails {
@@ -1227,6 +1258,8 @@ fn several_roles_for_one_commodity_are_fine() {
     );
 }
 
+/// "Unless the active FRBC.OperationMode is the first": a fact about one actuator, not about
+/// the session.
 #[test]
 fn the_previous_mode_rule_is_per_actuator() {
     let first_status = |actuator: &str| frbc::ActuatorStatus {
@@ -1240,7 +1273,7 @@ fn the_previous_mode_rule_is_per_actuator() {
     // `a1` has reported before; `a2` has not.
     let active = [(id("a1"), id("om0"))];
     let ctx = Context {
-        active_modes: &active,
+        active_modes: Some(&active),
         ..Context::empty()
     };
 
@@ -1273,7 +1306,7 @@ fn one_neutral_identifier_covers_all_three_control_types() {
         transition_timestamp: None,
     }
     .validate(&Context {
-        active_modes: &ombc_active,
+        active_modes: Some(&ombc_active),
         ..Context::empty()
     });
 
@@ -1287,7 +1320,7 @@ fn one_neutral_identifier_covers_all_three_control_types() {
         transition_timestamp: None,
     }
     .validate(&Context {
-        active_modes: &ddbc_active,
+        active_modes: Some(&ddbc_active),
         ..Context::empty()
     });
 
@@ -1321,13 +1354,13 @@ fn every_rule_in_the_catalogue_has_a_case() {
 #[test]
 fn the_catalogue_is_the_size_the_documentation_claims() {
     // A number that cannot be moved by relabelling: it is the length of the table.
-    assert_eq!(rules::RULES.len(), 65);
+    assert_eq!(rules::RULES.len(), 70);
     let errors = rules::RULES
         .iter()
         .filter(|r| r.severity == s2_kit::validate::Severity::Error)
         .count();
     let warnings = rules::RULES.len() - errors;
-    assert_eq!((errors, warnings), (45, 20));
+    assert_eq!((errors, warnings), (47, 23));
 }
 
 #[test]
@@ -1360,7 +1393,7 @@ fn the_state_rules_are_what_a_session_actually_answers_with() {
         CemConfig::default(),
     );
     c.open();
-    let early = encode(&Message::from(charge("i1", 0.5, c.now)));
+    let early = encode(&Message::from(charge("i1", 0.5, c.now))).unwrap();
     let inbound = c.rm.handle_text(&early, c.now);
     assert!(inbound.report.contains(rules::NOT_ALLOWED_IN_STATE));
 
@@ -1369,7 +1402,7 @@ fn the_state_rules_are_what_a_session_actually_answers_with() {
         .select_control_type(ControlType::FillRateBasedControl, c.now)
         .unwrap();
     c.pump();
-    let wrong_way = encode(&Message::from(battery_system(c.now)));
+    let wrong_way = encode(&Message::from(battery_system(c.now))).unwrap();
     let inbound = c.cem.handle_text(&wrong_way, c.now);
     assert!(inbound.accepted(), "an RM description is fine at a CEM");
     let inbound = c.rm.handle_text(&wrong_way, c.now);
@@ -1441,4 +1474,317 @@ fn a_profile_whose_containers_cannot_all_fit_is_reported() {
         &profile("2024-01-01T16:00:00Z", containers),
         &chosen
     ));
+}
+
+/// Every array the schema bounds, one item too long and one too short.
+#[test]
+fn every_array_bound_in_the_schema_is_enforced() {
+    use s2_kit::schema::{self, Kind};
+    use serde_json::Value;
+
+    /// Every bounded array inside `value`: its owner, its property and its JSON pointer.
+    fn arrays(value: &Value, owner: &str, at: &str, out: &mut Vec<(String, String, String)>) {
+        let spec = schema::type_spec(owner).expect("a type in the table");
+        for property in spec.properties {
+            let Some(child) = value.get(property.name) else {
+                continue;
+            };
+            let here = format!("{at}/{}", property.name);
+            if property.kind.bounds().is_some() {
+                out.push((owner.into(), property.name.into(), here.clone()));
+            }
+            match property.kind {
+                Kind::Object(inner) => arrays(child, inner, &here, out),
+                Kind::ObjectArray(inner, _) => {
+                    for (i, item) in child.as_array().into_iter().flatten().enumerate() {
+                        arrays(item, inner, &format!("{here}/{i}"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut covered = BTreeSet::new();
+    let mut missed = BTreeSet::new();
+    for message in s2_kit::testing::every_message() {
+        let whole = serde_json::to_value(&message).unwrap();
+        let mut found = Vec::new();
+        arrays(&whole, message.kind().as_str(), "", &mut found);
+        for (owner, property, pointer) in found {
+            let bounds = schema::type_spec(&owner)
+                .and_then(|t| t.property(&property))
+                .and_then(|p| p.kind.bounds())
+                .unwrap();
+            let item = whole.pointer(&pointer).unwrap()[0].clone();
+            let too_long = bounds.max.map(|max| max + 1);
+            let too_short = bounds.min.and_then(|min| min.checked_sub(1));
+            for len in [too_long, too_short].into_iter().flatten() {
+                if item.is_null() && len > 0 {
+                    continue; // the example is empty; another instance has to cover it
+                }
+                let mut value = whole.clone();
+                *value.pointer_mut(&pointer).unwrap() =
+                    Value::Array(vec![item.clone(); usize::try_from(len).unwrap()]);
+                let report = serde_json::from_value::<Message>(value)
+                    .unwrap()
+                    .validate(&Context::empty());
+                covered.insert((owner.clone(), property.clone()));
+                if !report
+                    .violations()
+                    .iter()
+                    .any(|v| v.rule == rules::ARRAY_BOUNDS && v.path == pointer)
+                {
+                    missed.insert(format!("{owner}.{property} with {len} items"));
+                }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "not enforced: {missed:#?}");
+
+    let bounded: BTreeSet<_> = schema::TYPES
+        .iter()
+        .flat_map(|t| t.properties.iter().map(move |p| (t.name, p)))
+        .filter(|(_, p)| p.kind.bounds().is_some())
+        .map(|(owner, p)| (owner.to_owned(), p.name.to_owned()))
+        .collect();
+    assert_eq!(covered, bounded, "every_message() must reach every array");
+}
+
+fn transition(name: &str, from: &str, to: &str) -> Transition {
+    Transition {
+        id: id(name),
+        from: id(from),
+        to: id(to),
+        start_timers: vec![],
+        blocking_timers: vec![],
+        transition_costs: None,
+        transition_duration: None,
+        abnormal_condition_only: false,
+    }
+}
+
+/// Validates an instruction to `om2` while `a1` is in `om1`, with `timer0` running until
+/// ten minutes from now.
+fn instruct_om2(transitions: Vec<Transition>, instruction: frbc::Instruction) -> Report {
+    let system = frbc_system(
+        vec![
+            frbc_mode("om1", vec![(0.0, 100.0)]),
+            frbc_mode("om2", vec![(0.0, 100.0)]),
+        ],
+        transitions,
+    );
+    let active = [(id("a1"), id("om1"))];
+    let timers = [TimerState {
+        actuator: id("a1"),
+        timer: id("timer0"),
+        finished_at: at("2024-01-01T12:10:00Z"),
+    }];
+    with(
+        instruction,
+        &Context {
+            frbc: Some(&system),
+            active_modes: Some(&active),
+            timers: Some(&timers),
+            now: Some(now()),
+            ..Context::empty()
+        },
+    )
+}
+
+fn blocked_by_timer0(name: &str) -> Transition {
+    Transition {
+        blocking_timers: vec![id("timer0")],
+        ..transition(name, "om1", "om2")
+    }
+}
+
+#[test]
+fn a_timer_is_judged_when_the_instruction_executes() {
+    let instruct_at = |when: &str| {
+        instruct_om2(
+            vec![blocked_by_timer0("t1")],
+            frbc::Instruction {
+                execution_time: at(when),
+                ..frbc_instruction("om2", 0.5)
+            },
+        )
+    };
+    let blocked = |when| instruct_at(when).contains(rules::BLOCKED_BY_TIMER);
+    assert!(blocked("2024-01-01T12:05:00Z"));
+    assert!(
+        !blocked("2024-01-01T12:10:00Z"),
+        "the timer is done by then"
+    );
+    // "When the specified execution time is in the past, execution must start as soon as
+    // possible", so the past is now.
+    assert!(blocked("2024-01-01T11:00:00Z"));
+}
+
+#[test]
+fn any_one_usable_transition_is_enough() {
+    let abnormal = Transition {
+        abnormal_condition_only: true,
+        ..transition("t1", "om1", "om2")
+    };
+    let free = transition("t2", "om1", "om2");
+    let instruction = || frbc_instruction("om2", 0.5);
+
+    let report = instruct_om2(vec![abnormal.clone(), free.clone()], instruction());
+    assert!(report.is_empty(), "{report}");
+    let report = instruct_om2(vec![blocked_by_timer0("t3"), free], instruction());
+    assert!(report.is_empty(), "{report}");
+
+    let report = instruct_om2(vec![abnormal, blocked_by_timer0("t3")], instruction());
+    assert!(!report.has_errors(), "{report}");
+    assert!(report.contains(rules::BLOCKED_BY_TIMER));
+}
+
+#[test]
+fn power_constraints_are_judged_when_the_instruction_executes() {
+    let judge = |from: &str, until: Option<&str>, execution: &str| {
+        let constraints = [pebc::PowerConstraints {
+            valid_from: at(from),
+            valid_until: until.map(at),
+            ..pebc_constraints(false)
+        }];
+        with(
+            pebc::Instruction {
+                execution_time: at(execution),
+                ..pebc_instruction(-1000.0)
+            },
+            &Context {
+                pebc_constraints: Some(&constraints),
+                now: Some(now()),
+                ..Context::empty()
+            },
+        )
+    };
+    // Planned ahead: not in force yet, and in force when it matters.
+    let report = judge("2024-01-01T13:00:00Z", None, "2024-01-01T13:00:00Z");
+    assert!(report.is_empty(), "{report}");
+    // In force now, and expired by the time the envelope starts.
+    let report = judge(
+        "2024-01-01T11:00:00Z",
+        Some("2024-01-01T13:00:00Z"),
+        "2024-01-01T14:00:00Z",
+    );
+    assert!(!report.is_empty());
+}
+
+#[test]
+fn a_sequence_for_abnormal_conditions_needs_one() {
+    let mut profile = ppbc_profile(true);
+    profile.power_sequence_containers[0].power_sequences[0].abnormal_condition_only = true;
+    let profiles = [profile];
+    let ctx = Context {
+        ppbc_profiles: Some(&profiles),
+        ..Context::empty()
+    };
+    let schedule = |abnormal_condition| ppbc::ScheduleInstruction {
+        message_id: id("m2"),
+        id: id("i1"),
+        power_profile_id: id("p1"),
+        sequence_container_id: id("c1"),
+        power_sequence_id: id("s1"),
+        execution_time: now(),
+        abnormal_condition,
+    };
+    assert!(with(schedule(false), &ctx).contains(rules::ABNORMAL_ONLY));
+    assert!(with(schedule(true), &ctx).is_empty());
+}
+
+#[test]
+fn a_profile_status_must_be_about_something_the_profile_has() {
+    let profiles = [ppbc_profile(true)];
+    let judge = |profile: &str, container: &str, sequence: &str| {
+        with(
+            ppbc::PowerProfileStatus {
+                message_id: id("m1"),
+                sequence_container_status: vec![ppbc::PowerSequenceContainerStatus {
+                    power_profile_id: id(profile),
+                    sequence_container_id: id(container),
+                    selected_sequence_id: Some(id(sequence)),
+                    progress: None,
+                    status: ppbc::PowerSequenceStatus::Scheduled,
+                }],
+            },
+            &Context {
+                ppbc_profiles: Some(&profiles),
+                ..Context::empty()
+            },
+        )
+    };
+    assert!(judge("p1", "c1", "s1").is_empty());
+    assert!(judge("p1", "c1", "nope").has_errors());
+    assert!(judge("p1", "nope", "s1").has_errors());
+    // The profile may have expired or been revoked while the status was on its way.
+    let report = judge("nope", "c1", "s1");
+    assert!(!report.is_empty() && !report.has_errors(), "{report}");
+}
+
+#[test]
+fn none_published_is_not_the_same_as_unknown() {
+    let judge = |table| {
+        with(
+            pebc_instruction(-1000.0),
+            &Context {
+                pebc_constraints: table,
+                ..Context::empty()
+            },
+        )
+    };
+    assert!(
+        judge(None).is_empty(),
+        "nothing is known, so nothing is said"
+    );
+    assert!(judge(Some(&[])).contains(rules::PEBC_UNKNOWN_CONSTRAINTS));
+}
+
+#[test]
+fn bands_may_be_listed_in_any_order() {
+    let of = |bands| alone(frbc_system(vec![frbc_mode("om1", bands)], vec![]));
+    let descending = of(vec![(50.0, 100.0), (0.0, 50.0)]);
+    assert!(descending.is_empty(), "{descending}");
+    let shuffled = of(vec![(50.0, 75.0), (0.0, 50.0), (75.0, 100.0)]);
+    assert!(shuffled.is_empty(), "{shuffled}");
+    let gap = of(vec![(60.0, 100.0), (0.0, 50.0)]);
+    assert!(gap.contains(rules::FRBC_ELEMENTS_CONTIGUOUS));
+}
+
+#[test]
+fn a_range_is_ordered_only_where_the_standard_says_so() {
+    let falling = NumberRange::new(0.0, -5.0);
+    let report = alone(ddbc::PresentDemandStatus {
+        message_id: id("m1"),
+        present_demand_rate: falling,
+    });
+    assert!(report.is_empty(), "{report}");
+
+    let mut system = frbc_system(vec![frbc_mode("om1", vec![(0.0, 100.0)])], vec![]);
+    system.storage.fill_level_range = NumberRange::new(100.0, 0.0);
+    let report = alone(system);
+    assert!(report.is_empty(), "{report}");
+}
+
+#[test]
+fn only_the_owner_of_an_object_may_revoke_it() {
+    use EnergyManagementRole::{Cem, Rm};
+
+    let revoke = |sender, object_type| {
+        with(
+            RevokeObject {
+                message_id: id("m1"),
+                object_type,
+                object_id: id("x1"),
+            },
+            &Context::empty()
+                .sent_by(sender)
+                .active(ControlType::FillRateBasedControl),
+        )
+    };
+    assert!(revoke(Cem, RevokableObjects::FrbcInstruction).is_empty());
+    assert!(revoke(Rm, RevokableObjects::FrbcSystemDescription).is_empty());
+    assert!(revoke(Cem, RevokableObjects::FrbcSystemDescription).has_errors());
+    assert!(revoke(Rm, RevokableObjects::FrbcInstruction).has_errors());
 }

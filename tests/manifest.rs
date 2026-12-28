@@ -3,7 +3,7 @@
 //! Cargo features fail silently: a `?`-gated feature whose optional dependency is never
 //! activated is not an error, not a warning and not visible in `cargo tree`. It is inert,
 //! and the first sign of it is a runtime fault on a machine that is not the one that built
-//! the crate. These are the invariants of this manifest nothing else can check (D52).
+//! the crate. These are the invariants of this manifest nothing else can check.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -111,7 +111,7 @@ fn the_default_feature_set_pulls_no_tls_at_all() {
     let features = features(&text);
     let default = features.get("default").expect("a `default` feature");
 
-    // `tls-ring` is in `default` so that *when* TLS is compiled in there is a provider,
+    // `tls-aws-lc-rs` is in `default` so that *when* TLS is compiled in there is a provider,
     // not so that every consumer links one. Nothing in `default` may drag rustls in.
     for entry in default {
         assert!(
@@ -124,8 +124,12 @@ fn the_default_feature_set_pulls_no_tls_at_all() {
         );
     }
     assert!(
-        default.contains(&"tls-ring".to_string()),
+        default.contains(&"tls-aws-lc-rs".to_string()),
         "a build that does compile TLS in should have a provider without asking: {default:?}"
+    );
+    assert!(
+        !default.contains(&"tls-ring".to_string()),
+        "and exactly one: {default:?}"
     );
 }
 
@@ -191,5 +195,16 @@ fn the_message_model_needs_four_crates() {
             list.iter().any(|e| e == "connect" || e == "tokio"),
             "`{driver}` uses `connect::proto` and must imply `connect`: {list:?}"
         );
+    }
+}
+
+/// A default build has post-quantum key exchange and nothing older than TLS 1.3, and
+/// neither can be had back by accident through a dependency's features.
+#[test]
+fn tls_is_1_3_and_nothing_older() {
+    let text = manifest();
+    for line in text.lines() {
+        let code = line.split_once('#').map_or(line, |(code, _)| code);
+        assert!(!code.contains("tls12"), "{line}");
     }
 }

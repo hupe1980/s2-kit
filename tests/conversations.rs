@@ -13,7 +13,7 @@
 )]
 
 use s2_kit::prelude::*;
-use s2_kit::session::{CemConfig, CemEvent, Instructed, OutOfOrderPolicy, RmConfig, RmEvent};
+use s2_kit::session::{OutOfOrderPolicy, SendError};
 use s2_kit::testing::{Conversation, Direction, battery_system, charge, pv_constraints};
 use s2_kit::validate::rules;
 
@@ -306,7 +306,7 @@ fn a_duplicate_delivery_is_answered_again_and_not_processed_twice() {
     c.pump();
     let _ = c.take_rm_events();
 
-    let instruction = encode(&Message::from(charge("instr0", 0.5, c.now)));
+    let instruction = encode(&Message::from(charge("instr0", 0.5, c.now))).unwrap();
     let first = c.rm.handle_text(&instruction, c.now);
     let second = c.rm.handle_text(&instruction, c.now);
 
@@ -358,7 +358,8 @@ fn a_permanent_error_closes_the_session_as_the_standard_says() {
         handle.id,
         ReceptionStatusValues::PermanentError,
         "cannot go on",
-    )));
+    )))
+    .unwrap();
     c.rm.handle_text(&nack, c.now);
 
     assert!(c.rm.state().is_closed());
@@ -463,7 +464,7 @@ fn the_two_specifications_spell_one_version_two_ways_and_the_handshake_survives_
 #[test]
 fn the_two_sides_settle_on_the_beta_profile_when_that_is_all_they_share() {
     let mut c = Conversation::new(
-        RmConfig::default().offering([ProtocolVersion::V0_0_2_BETA]),
+        RmConfig::default().versions([ProtocolVersion::V0_0_2_BETA]),
         s2_kit::testing::battery_details(),
         CemConfig::default(),
     );
@@ -657,7 +658,7 @@ fn a_transcript_reads_back_and_replays_through_an_analyzer() {
             observed.report.is_empty(),
             "{} {}: {}",
             entry.direction.as_str(),
-            entry.kind,
+            entry.kind.unwrap(),
             observed.report
         );
     }
@@ -698,7 +699,7 @@ fn a_conversation_the_engines_produced_replays_clean() {
     // Every message that needs an answer got one, and `ReceptionStatus` never does.
     let answerable = entries
         .iter()
-        .filter(|e| e.kind != s2_kit::MessageKind::ReceptionStatus)
+        .filter(|e| e.kind != Some(MessageKind::ReceptionStatus))
         .count();
     assert_eq!(report.answered, answerable);
 }
@@ -866,13 +867,14 @@ fn nothing_is_ever_sent_without_being_acknowledged() {
         .unwrap();
     c.pump();
     c.rm.send(battery_system(c.now), c.now).unwrap();
+    c.pump();
     c.cem.instruct(charge("i1", 1.0, c.now), c.now).unwrap();
     c.pump();
 
     let mut expecting = 0usize;
     let mut acks = 0usize;
     for entry in c.transcript() {
-        if entry.kind == MessageKind::ReceptionStatus {
+        if entry.kind == Some(MessageKind::ReceptionStatus) {
             acks += 1;
         } else {
             expecting += 1;
@@ -1083,4 +1085,385 @@ fn a_handshake_under_s2_connect_is_acknowledged_and_changes_nothing() {
         vec![MessageKind::ReceptionStatus],
         "an acknowledgement, and no HandshakeResponse"
     );
+}
+
+// ---------------------------------------------------------------------------
+// What a lost, late, repeated or refused message leaves behind
+// ---------------------------------------------------------------------------
+
+/// A battery under FRBC control that has published its description.
+fn controlled_battery() -> Conversation {
+    let mut c = Conversation::battery();
+    c.open();
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    c.pump();
+    c.rm.send(battery_system(c.now), c.now).unwrap();
+    c.pump();
+    c.assert_no_refusals();
+    let _ = (c.take_rm_events(), c.take_cem_events());
+    c
+}
+
+fn answer(subject: Id, status: ReceptionStatusValues) -> String {
+    encode(&Message::from(ReceptionStatus::error(
+        subject, status, "no",
+    )))
+    .unwrap()
+}
+
+#[test]
+fn what_was_refused_for_now_is_read_again_when_it_is_sent_again() {
+    // `S2J schemas/ReceptionStatusValues`: on TEMPORARY_ERROR "Try to send the message
+    // again". Both halves of that have to work: the sender may, and the receiver looks.
+    let mut c = controlled_battery();
+    let mut offline = true;
+    c.rm.set_inbound_policy(move |message| {
+        (message.is_instruction() && std::mem::take(&mut offline))
+            .then(|| s2_kit::session::Refusal::Temporary("bus is offline".into()))
+    });
+
+    let instruction = charge("instr0", 0.5, c.now);
+    c.cem.instruct(instruction.clone(), c.now).unwrap();
+    c.pump();
+    let retry = c.take_cem_events().into_iter().any(|e| {
+        matches!(e, CemEvent::Nacked { consequence, .. }
+            if consequence == s2_kit::types::common::Consequence::Retry)
+    });
+    assert!(retry);
+    assert!(c.first_instruction().is_none());
+
+    c.cem.instruct(instruction, c.now).unwrap();
+    c.pump();
+    assert!(c.first_instruction().is_some(), "the second one arrived");
+    assert_eq!(c.rm.stats().duplicates, 0);
+}
+
+#[test]
+fn a_message_id_can_be_used_once() {
+    // The peer would take the second for a repeated delivery, answer OK and drop it.
+    let mut c = controlled_battery();
+    let mut status = frbc::StorageStatus {
+        message_id: Id::parse("ss1").unwrap(),
+        present_fill_level: 52.0,
+    };
+    c.rm.send(status.clone(), c.now).unwrap();
+    status.present_fill_level = 53.0;
+    let spent = Err(SendError::DuplicateId(status.message_id));
+    assert_eq!(c.rm.send(status.clone(), c.now), spent, "on its way");
+    c.pump();
+    assert_eq!(c.rm.send(status, c.now), spent, "and accepted");
+}
+
+#[test]
+fn an_unanswered_message_may_be_sent_again() {
+    let mut c = controlled_battery();
+    let instruction = charge("instr0", 0.5, c.now);
+    c.cem.instruct(instruction.clone(), c.now).unwrap();
+    c.drop_cem_traffic();
+    c.advance_silently(Duration::from_secs(6));
+    c.cem.instruct(instruction, c.now).unwrap();
+    c.pump();
+    assert!(c.first_instruction().is_some());
+    c.assert_no_refusals();
+}
+
+#[test]
+fn a_selection_acknowledged_too_late_still_counts() {
+    // The resource changed when it answered. A manager that threw the late answer away
+    // would think nothing is selected, and refuse everything the resource then sends.
+    let mut c = Conversation::battery();
+    c.open();
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    let select = c.cem.poll_transmit().unwrap().text;
+    c.advance_silently(Duration::from_secs(6));
+    let events = c.take_cem_events();
+    assert!(events.iter().any(|e| matches!(e, CemEvent::AckTimedOut(_))));
+    assert_eq!(c.cem.stats().ack_timeouts, 1);
+
+    c.rm.handle_text(&select, c.now);
+    c.pump();
+    assert_eq!(c.cem.state(), c.rm.state());
+    assert!(c.cem.state().is_active());
+    assert_eq!(c.cem.stats().unmatched_acks, 0);
+}
+
+#[test]
+fn two_selections_in_a_row_leave_both_sides_in_the_last() {
+    let mut c = Conversation::battery();
+    c.open();
+    for control_type in [
+        ControlType::FillRateBasedControl,
+        ControlType::NoSelection,
+        ControlType::FillRateBasedControl,
+    ] {
+        c.cem.select_control_type(control_type, c.now).unwrap();
+    }
+    c.pump();
+    assert!(c.rm.state().is_active());
+    assert_eq!(c.cem.state(), c.rm.state());
+}
+
+#[test]
+fn only_the_publisher_can_withdraw_an_object() {
+    let mut c = controlled_battery();
+    let description = c.rm.registry().frbc.as_ref().unwrap().message_id;
+    let theft = format!(
+        r#"{{"message_type":"RevokeObject","message_id":"x1",
+            "object_type":"FRBC.SystemDescription","object_id":"{description}"}}"#
+    );
+    c.rm.handle_text(&theft, c.now);
+    assert!(c.rm.registry().frbc.is_some(), "it is the resource's own");
+}
+
+#[test]
+fn a_refused_message_leaves_no_trace_at_the_sender() {
+    let mut c = controlled_battery();
+    let now = c.now;
+    let first = c.rm.registry().frbc.as_ref().unwrap().message_id;
+
+    // Two more descriptions; the manager refuses both, in either order.
+    for order in [[0, 1], [1, 0]] {
+        let sent: Vec<Id> = (0..2)
+            .map(|_| {
+                let mut system = battery_system(now);
+                system.message_id = Id::generate();
+                c.rm.send(system, now).unwrap().id
+            })
+            .collect();
+        for i in order {
+            let refusal = answer(sent[i], ReceptionStatusValues::InvalidContent);
+            c.rm.handle_text(&refusal, now);
+        }
+        let in_force = c.rm.registry().frbc.as_ref().map(|d| d.message_id);
+        assert_eq!(in_force, Some(first), "the manager still has the first");
+        c.drop_rm_traffic();
+    }
+
+    // A state of charge is a fact, whether or not the manager wanted to hear it.
+    let status = frbc::StorageStatus::builder()
+        .present_fill_level(40.0)
+        .build();
+    let id = c.rm.send(status, now).unwrap().id;
+    c.rm.handle_text(&answer(id, ReceptionStatusValues::InvalidContent), now);
+    assert_eq!(c.rm.registry().fill_level, Some(40.0));
+}
+
+#[test]
+fn an_instruction_for_a_description_the_manager_refused_names_nothing() {
+    let mut c = Conversation::battery();
+    c.open();
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    c.pump();
+    let now = c.now;
+    let sent = c.rm.send(battery_system(now), now).unwrap().id;
+    c.drop_rm_traffic();
+    c.rm.handle_text(&answer(sent, ReceptionStatusValues::InvalidContent), now);
+
+    let instruction = s2_kit::codec::encode(&charge("instr0", 0.5, now).into()).unwrap();
+    c.rm.handle_text(&instruction, now);
+    assert_eq!(c.first_instruction(), None);
+    let answered = std::iter::from_fn(|| c.rm.poll_transmit()).last().unwrap();
+    assert!(answered.text.contains("INVALID_CONTENT"), "{answered:?}");
+}
+
+/// The clocks of the two sides may differ, so what one side holds back as future the other
+/// may be running on.
+#[test]
+fn an_instruction_may_precede_the_start_of_the_description_it_names() {
+    let mut c = Conversation::battery();
+    c.open();
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    c.pump();
+    let soon = c.now.checked_add(Duration::from_secs(2)).unwrap();
+    c.rm.send(battery_system(soon), c.now).unwrap();
+    c.pump();
+    c.cem.instruct(charge("instr0", 0.5, c.now), c.now).unwrap();
+    c.pump();
+    assert!(c.first_instruction().is_some());
+    c.assert_no_refusals();
+}
+
+/// Anybody can name an identifier. Only the side that published it can take it back.
+#[test]
+fn a_manager_cannot_revoke_what_the_resource_published() {
+    let mut c = controlled_battery();
+    let published = c.rm.registry().frbc.as_ref().unwrap().message_id;
+    let revoke = format!(
+        r#"{{"message_type":"RevokeObject","message_id":"rev1","object_type":"FRBC.SystemDescription","object_id":"{published}"}}"#
+    );
+    c.rm.handle_text(&revoke, c.now);
+    let answered = c.rm.poll_transmit().unwrap();
+    assert!(answered.text.contains("INVALID_CONTENT"), "{answered:?}");
+    let in_force = c.rm.registry().frbc.as_ref().map(|d| d.message_id);
+    assert_eq!(in_force, Some(published));
+}
+
+#[test]
+fn another_control_type_starts_from_nothing_published() {
+    let mut c = controlled_battery();
+    c.cem.instruct(charge("instr0", 0.5, c.now), c.now).unwrap();
+    c.pump();
+    // The same one again is no change.
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    c.pump();
+    assert!(c.rm.registry().frbc.is_some());
+
+    for control_type in [ControlType::NoSelection, ControlType::FillRateBasedControl] {
+        c.cem.select_control_type(control_type, c.now).unwrap();
+        c.pump();
+    }
+    for registry in [c.rm.registry(), c.cem.registry()] {
+        assert!(registry.frbc.is_none() && registry.details.is_some());
+        assert!(registry.active_modes.is_empty() && registry.fill_level.is_none());
+        assert_eq!(registry.instructions.len(), 1, "for a last status update");
+    }
+    c.assert_no_refusals();
+}
+
+#[test]
+fn the_version_is_agreed_once() {
+    let mut c = Conversation::battery();
+    c.open();
+    assert_eq!(c.rm.profile(), WireProfile::V1_0_0);
+    let response = r#"{"message_type":"HandshakeResponse","message_id":"hr2",
+        "selected_protocol_version":"0.0.2-beta"}"#;
+    c.rm.handle_text(response, c.now);
+    let handshake = r#"{"message_type":"Handshake","message_id":"h2","role":"RM",
+        "supported_protocol_versions":["0.0.2-beta"]}"#;
+    c.cem.handle_text(handshake, c.now);
+    assert_eq!(c.rm.profile(), WireProfile::V1_0_0);
+    assert_eq!(c.cem.profile(), WireProfile::V1_0_0);
+}
+
+#[test]
+fn a_version_this_build_cannot_speak_does_not_hide_one_it_can() {
+    let future = ProtocolVersion::new("9.0.0");
+    let versions = [future.clone(), ProtocolVersion::V1_0_0];
+    let mut c = Conversation::new(
+        RmConfig::default().versions(versions.clone()),
+        s2_kit::testing::battery_details(),
+        CemConfig::default().versions(versions),
+    );
+    c.open();
+    assert_eq!(
+        c.cem.negotiated_version(),
+        Some(&ProtocolVersion::V1_0_0),
+        "{:?}",
+        c.cem.state()
+    );
+}
+
+#[test]
+fn a_manager_that_is_spoken_to_before_it_is_opened_opens() {
+    let mut c = Conversation::battery();
+    c.rm.open(c.now);
+    c.pump();
+    assert!(matches!(c.cem.state(), SessionState::Connected));
+    let handshakes = c
+        .flow_without_acks()
+        .into_iter()
+        .filter(|(_, kind)| *kind == MessageKind::Handshake)
+        .count();
+    assert_eq!(handshakes, 2, "the manager introduces itself as well");
+}
+
+#[test]
+fn the_end_of_a_session_names_the_control_type_that_was_active() {
+    let mut c = controlled_battery();
+    c.rm.transport_closed();
+    let closed = c.take_rm_events().into_iter().find_map(|e| match e {
+        RmEvent::Closed { control_type, .. } => control_type,
+        _ => None,
+    });
+    assert_eq!(closed, Some(ControlType::FillRateBasedControl));
+}
+
+#[test]
+fn asking_to_end_the_session_ends_it_however_it_is_sent() {
+    let mut c = controlled_battery();
+    let request = SessionRequest::builder()
+        .request(SessionRequestType::Terminate)
+        .build();
+    c.rm.send(request, c.now).unwrap();
+    assert!(c.rm.state().is_closed());
+}
+
+#[test]
+fn a_manager_can_be_told_to_hold_back_a_blocked_instruction() {
+    let mut c = Conversation::new(
+        RmConfig::default(),
+        s2_kit::testing::battery_details(),
+        CemConfig::default().enforce_transitions(),
+    );
+    c.open();
+    c.cem
+        .select_control_type(ControlType::FillRateBasedControl, c.now)
+        .unwrap();
+    c.pump();
+    let at = c.now.checked_add(Duration::from_secs(600)).unwrap();
+    c.rm.send(battery_system(c.now), c.now).unwrap();
+    let mode = frbc::ActuatorStatus::builder()
+        .actuator_id(Id::parse("actuator1").unwrap())
+        .active_operation_mode_id(Id::parse("discharge").unwrap())
+        .operation_mode_factor(1.0)
+        .build();
+    c.rm.send(mode, c.now).unwrap();
+    let timer = frbc::TimerStatus::builder()
+        .timer_id(Id::parse("cooldown").unwrap())
+        .actuator_id(Id::parse("actuator1").unwrap())
+        .finished_at(at)
+        .build();
+    c.rm.send(timer, c.now).unwrap();
+    c.pump();
+
+    let mut instruction = charge("instr0", 0.0, c.now);
+    instruction.operation_mode = Id::parse("idle").unwrap();
+    let error = c.cem.instruct(instruction, c.now).unwrap_err();
+    assert!(error.to_string().contains(rules::BLOCKED_BY_TIMER.as_str()));
+}
+
+#[test]
+fn a_transcript_keeps_and_reports_a_message_nobody_knows() {
+    let log = concat!(
+        r#"{"t":"2024-01-01T12:00:00Z","dir":"rm>cem","msg":{"message_type":"FRBC.Invented","message_id":"m1"}}"#,
+        "\n"
+    );
+    let entries = s2_kit::testing::read_s2log(log);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, None);
+    let report = s2_kit::testing::replay(&entries);
+    assert!(!report.is_conforming());
+    assert!(report.to_string().contains("(unknown message)"), "{report}");
+}
+
+#[test]
+fn a_retry_replays_clean() {
+    let line = |dir: &str, msg: &str| {
+        format!(r#"{{"t":"2024-01-01T12:00:00Z","dir":"{dir}","msg":{msg}}}"#)
+    };
+    let measurement = r#"{"message_type":"PowerMeasurement","message_id":"m1","measurement_timestamp":"2024-01-01T12:00:00Z","values":[{"commodity_quantity":"ELECTRIC.POWER.L1","value":1.0}]}"#;
+    let answer = |status: &str| {
+        format!(
+            r#"{{"message_type":"ReceptionStatus","subject_message_id":"m1","status":"{status}"}}"#
+        )
+    };
+    let log = [
+        line("rm>cem", measurement),
+        line("cem>rm", &answer("TEMPORARY_ERROR")),
+        line("rm>cem", measurement),
+        line("cem>rm", &answer("OK")),
+    ]
+    .join("\n");
+    let report = s2_kit::testing::replay(&s2_kit::testing::read_s2log(&log));
+    assert!(report.findings.is_empty(), "{report}");
 }

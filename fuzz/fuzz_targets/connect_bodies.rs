@@ -11,9 +11,10 @@
 
 use libfuzzer_sys::fuzz_target;
 use s2_kit::connect::proto::{
-    ConnectionDetails, ConnectionDetailsPost, ConnectionDetailsRequest, FinalizePairing,
-    PairingAccepted, PairingRefused, PairingRequest, SessionGrant, SessionRefused,
-    SessionRequest, UnpairRequest,
+    CancelPreparePairing, CommunicationDetails, ConnectionDetails, ConnectionDetailsPost,
+    ConnectionDetailsRequest, FinalizePairing, PairingAccepted, PairingRefused, PairingRequest,
+    PreparePairing, SessionGrant, SessionRefused, SessionRequest, UnpairRequest, WaitForPairing,
+    WaitInstruction,
 };
 
 /// Parse, re-encode, parse again, and require the two parses to agree.
@@ -44,8 +45,12 @@ fuzz_target!(|data: &[u8]| {
 
     round_trip!(
         text,
-        // Pairing: the two unauthenticated ones first.
+        // What anyone can send, or answer: no secret has been checked yet.
         PairingRequest,
+        PreparePairing,
+        CancelPreparePairing,
+        Vec<WaitForPairing>,
+        Vec<WaitInstruction>,
         PairingAccepted,
         PairingRefused,
         ConnectionDetailsRequest,
@@ -56,6 +61,7 @@ fuzz_target!(|data: &[u8]| {
         SessionRequest,
         SessionGrant,
         SessionRefused,
+        CommunicationDetails,
         UnpairRequest,
     );
 });

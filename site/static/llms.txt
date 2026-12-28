@@ -1,0 +1,26 @@
+# s2-kit
+
+> s2-kit is a Rust library for the S2 energy flexibility standard (EN 50491-12-2, IEC 63402-2-2). It implements S2 JSON v1.0.0 and 0.0.2-beta, and S2 Connect 1.0.0, for both roles: Resource Manager (RM) and Customer Energy Manager (CEM). Licence: MIT OR Apache-2.0.
+
+Install with `cargo add s2-kit`. It needs Rust 1.88 or later; the core is `no_std + alloc`. The session engines are sans-I/O: every call takes `now`, and drivers for WebSocket, HTTPS and DNS-SD are Cargo features (`tokio`, `connect-client`, `connect-server`, `discovery`). The `s2-kit` command-line tool (feature `cli`) validates messages and replays recorded conversations of any S2 implementation.
+
+## Guide
+
+- [Getting started](https://hupe1980.github.io/s2-kit/docs/getting-started/): install, build a Resource Manager session, run a conversation without a network
+- [Validation](https://hupe1980.github.io/s2-kit/docs/validation/): layers of checks, errors and warnings, replaying a transcript
+- [Sessions](https://hupe1980.github.io/s2-kit/docs/sessions/): acknowledgements, instructions, scheduling, timers, reconnecting
+- [S2 Connect](https://hupe1980.github.io/s2-kit/docs/connect/): discovery, pairing, session initiation, TLS trust, unpairing
+- [Errata](https://hupe1980.github.io/s2-kit/docs/errata/): defects in the specifications and how s2-kit handles them
+
+## Reference
+
+- [API documentation](https://docs.rs/s2-kit): all types and functions
+- [Rule catalogue](https://hupe1980.github.io/s2-kit/reference/rules/): every validation rule with its source
+- [Conformance statement](https://hupe1980.github.io/s2-kit/reference/conformance/): what is implemented and what is not claimed
+- [Data model](https://hupe1980.github.io/s2-kit/reference/model/): every S2 message and type, field by field
+
+## Optional
+
+- [Source code](https://github.com/hupe1980/s2-kit)
+- [Changelog](https://github.com/hupe1980/s2-kit/blob/main/CHANGELOG.md)
+- [S2 standard documentation](https://docs.s2standard.org/)

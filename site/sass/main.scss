@@ -1,6 +1,4 @@
-// One stylesheet, no JavaScript, no web fonts. A documentation site that needs a
-// framework to render a table is a documentation site that loads slowly on the rural
-// connection somebody's heat pump is behind.
+// No JavaScript, no web fonts.
 
 :root {
   --bg: #ffffff;
@@ -175,11 +173,10 @@ a:hover { text-decoration-thickness: 2px; }
   a { color: var(--text); }
 }
 
-// Anchors Zola inserts on headings: present, but not shouting.
+// Zola wraps the text of every heading in its anchor.
 .zola-anchor {
-  color: var(--muted); text-decoration: none;
-  margin-left: .4rem; opacity: 0;
-  h2:hover &, h3:hover & { opacity: 1; }
+  color: inherit; text-decoration: none;
+  &:hover { text-decoration: underline; }
 }
 
 // ---------------------------------------------------------------- code

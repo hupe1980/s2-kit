@@ -113,7 +113,10 @@ fn main() {
                 }
                 // A proxy forwards even what it would refuse to send: the peer that
                 // needs to see the problem is the one at the other end.
-                println!("{who} {}", encode(message));
+                match encode(message) {
+                    Ok(text) => println!("{who} {text}"),
+                    Err(e) => println!("  ✗ {e}"),
+                }
                 forwarded += 1;
             }
             None => {

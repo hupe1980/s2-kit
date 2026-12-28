@@ -1,13 +1,8 @@
 //! Watching a conversation without being in it.
 //!
-//! *Is this conversation legal?* is a question neither
-//! [`Context::empty`](crate::validate::Context::empty) nor a session can answer. An empty
-//! context knows nothing of what came before; a session knows only its own half — a
-//! Resource Manager's registry holds what it *received*, so replaying a transcript
-//! through one validates the instructions and misses the descriptions they name.
-//!
-//! An observer is the third thing: one [`Registry`] fed from **both** directions, and
-//! every message judged against it.
+//! An empty [`Context`](crate::validate::Context::empty) knows nothing of what came before,
+//! and a session knows only what it *received*. An [`Analyzer`] feeds one [`Registry`] from
+//! **both** directions and judges every message against it.
 //!
 //! ```
 //! use s2_kit::prelude::*;
@@ -31,13 +26,16 @@
 //! let _ = Rm;
 //! ```
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::core::Registry;
+use super::registry::{Effect, Registry, Scene};
 use crate::codec::{self, DecodeError, DecodeOptions, Strictness};
 use crate::message::{Message, MessageKind};
-use crate::types::common::{ControlType, EnergyManagementRole, ReceptionStatusValues};
+use crate::types::common::{
+    ControlType, EnergyManagementRole, ReceptionStatus, ReceptionStatusValues,
+};
 use crate::types::{Duration, Id, Timestamp, WireProfile};
 use crate::validate::{Phase, Report, Validate, rules};
 
@@ -62,8 +60,7 @@ pub struct Observed {
     /// recorded conversation can be diffed against it.
     ///
     /// `TEMPORARY_ERROR` and `PERMANENT_ERROR` are never produced: they are about the
-    /// receiver rather than the message, and depend on an
-    /// [`InboundPolicy`](super::InboundPolicy) an observer does not have.
+    /// receiver rather than the message, and only its application knows.
     pub status: ReceptionStatusValues,
 }
 
@@ -91,20 +88,18 @@ impl Observed {
 ///
 /// Feed it every frame, in order, with the role that sent it. It keeps one [`Registry`]
 /// from both sides, tracks the active control type, and validates each message with the
-/// full cross-message [`Context`](crate::validate::Context) — so `S2-FRBC-003`,
-/// `S2-STATE-001`, `S2-INST-001` and `S2-PEBC-006` fire here and nowhere else outside a
-/// live session.
+/// full cross-message [`Context`](crate::validate::Context).
 ///
-/// Decoding is **lenient** by default: an analyzer that refuses a message carrying a
-/// vendor extension hides the peer's real bug behind its own strictness.
-/// [`Analyzer::strict`] is the other choice.
-#[derive(Debug, Clone)]
+/// Decoding is **lenient** by default, so a vendor extension does not hide the findings
+/// behind it. [`Analyzer::strict`] is the other choice.
+#[derive(Debug)]
 pub struct Analyzer {
     registry: Registry,
     profile: WireProfile,
     strictness: Strictness,
     phase: Phase,
-    seen: Vec<Id>,
+    /// Accepted messages: who sent them, and what they changed.
+    seen: VecDeque<(EnergyManagementRole, Id, Effect)>,
     skew_tolerance: Duration,
     s2_connect: bool,
     max_message_bytes: usize,
@@ -129,7 +124,7 @@ impl Analyzer {
             // every message in a capture that starts mid-session. A `Handshake` is legal
             // in this row too, so nothing real is lost.
             phase: Phase::Connected,
-            seen: Vec::new(),
+            seen: VecDeque::new(),
             skew_tolerance: Duration::from_secs(30),
             s2_connect: false,
             max_message_bytes: DecodeOptions::DEFAULT_MAX_BYTES,
@@ -203,43 +198,47 @@ impl Analyzer {
         };
         // A description whose `valid_from` has arrived is in force before this message is
         // judged against it.
-        let _ = self.registry.activate_due(now);
+        while self.registry.activate_next(now).is_some() {}
 
-        match codec::decode_with(text, &options) {
-            Err(error) => Self::on_decode_error(sender, &error),
-            Ok(decoded) => {
-                let mut report = Report::new();
-                for path in &decoded.pruned {
-                    report.push(
-                        rules::UNKNOWN_PROPERTY,
-                        path,
-                        "property is not defined by the schema and was removed",
-                    );
-                }
-                let kind = decoded.message.kind();
-                {
-                    let ctx = self.registry.context(
-                        self.profile,
-                        sender,
-                        self.phase,
-                        self.s2_connect,
-                        now,
-                        &self.seen,
-                        self.skew_tolerance,
-                    );
-                    report.extend(decoded.message.validate(&ctx));
-                }
-                let status = report.reception_status();
-                self.record(&decoded.message, now);
-                Observed {
-                    sender,
-                    kind: Some(kind),
-                    message: Some(decoded.message),
-                    pruned: decoded.pruned,
-                    report,
-                    status,
-                }
-            }
+        let decoded = match codec::decode_with(text, &options) {
+            Ok(decoded) => decoded,
+            Err(error) => return Self::on_decode_error(sender, &error),
+        };
+        let mut report = decoded.warnings();
+        let message = decoded.message;
+        let repeated = message
+            .id()
+            .is_some_and(|id| self.position(sender, id).is_some());
+        // A repeated delivery is answered `OK` and not acted on, as an endpoint does.
+        let status = if repeated {
+            report.push(
+                rules::DUPLICATE_MESSAGE_ID,
+                "/message_id",
+                "this message was already accepted",
+            );
+            ReceptionStatusValues::Ok
+        } else {
+            report.extend(message.validate(&self.registry.context(&Scene {
+                profile: self.profile,
+                sender,
+                phase: self.phase,
+                s2_connect: self.s2_connect,
+                now,
+                skew_tolerance: self.skew_tolerance,
+            })));
+            report.reception_status()
+        };
+        // Nothing a receiver refuses becomes part of the conversation.
+        if status == ReceptionStatusValues::Ok && !repeated {
+            self.record(&message, sender, now);
+        }
+        Observed {
+            sender,
+            kind: Some(message.kind()),
+            message: Some(message),
+            pruned: decoded.pruned,
+            report,
+            status,
         }
     }
 
@@ -260,30 +259,65 @@ impl Analyzer {
         }
     }
 
-    /// Fold a message into what is known, whichever direction it went.
-    fn record(&mut self, message: &Message, now: Timestamp) {
+    /// A receiver refused what this observer had taken for accepted. It has no effect
+    /// then, and may be sent again.
+    fn answered(&mut self, by: EnergyManagementRole, answer: &ReceptionStatus, now: Timestamp) {
+        if answer.status == ReceptionStatusValues::Ok {
+            return;
+        }
+        let sender = match by {
+            EnergyManagementRole::Cem => EnergyManagementRole::Rm,
+            EnergyManagementRole::Rm => EnergyManagementRole::Cem,
+        };
+        let id = answer.subject_message_id;
+        if let Some(i) = self.position(sender, id)
+            && let Some((_, _, effect)) = self.seen.remove(i)
+        {
+            self.registry.undo(id, effect, now);
+        }
+    }
+
+    fn position(&self, sender: EnergyManagementRole, id: Id) -> Option<usize> {
+        self.seen
+            .iter()
+            .position(|(s, i, _)| (*s, *i) == (sender, id))
+    }
+
+    /// Fold an accepted message into what is known, whichever direction it went.
+    fn record(&mut self, message: &Message, sender: EnergyManagementRole, now: Timestamp) {
+        let mut effect = Effect::None;
         match message {
             // A control type is active from the moment it is selected. An observer cannot
             // wait for the acknowledgement the way a `CemSession` does: it may not have
             // been recorded, and a transcript that starts mid-session never carries it.
             Message::SelectControlType(select) => {
-                self.phase = Phase::selected(select.control_type);
+                let next = Phase::selected(select.control_type);
+                if next != self.phase {
+                    self.phase = next;
+                    self.registry.control_type_changed();
+                }
             }
-            Message::RevokeObject(revoke) => {
-                self.registry.revoke(revoke.object_type, revoke.object_id);
+            Message::RevokeObject(r) => self.registry.revoke(sender, r.object_type, r.object_id),
+            // What follows is read in the version the two sides agreed.
+            Message::HandshakeResponse(r) => {
+                if let Some(profile) = r.selected_protocol_version.wire_profile() {
+                    self.profile = profile;
+                }
             }
-            _ => self.registry.record(message, Some(now)),
+            Message::ReceptionStatus(answer) => self.answered(sender, answer, now),
+            _ => effect = self.registry.record(message, now),
         }
-        if let Some(id) = message.id()
-            && !self.seen.contains(&id)
-        {
-            self.seen.push(id);
-            if self.seen.len() > Registry::MAX_TRACKED {
-                self.seen.remove(0);
+        if let Some(id) = message.id() {
+            if self.seen.len() >= MAX_SEEN {
+                self.seen.pop_front();
             }
+            self.seen.push_back((sender, id, effect));
         }
     }
 }
+
+/// How many accepted identifiers the duplicate rule looks back over.
+const MAX_SEEN: usize = 256;
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,6 @@
 )]
 
 use s2_kit::prelude::*;
-use s2_kit::session::{CemConfig, CemEvent, RmConfig, RmEvent};
 use s2_kit::testing::{Conversation, battery_details, battery_system, charge};
 
 fn minutes(n: u64) -> Duration {
@@ -220,8 +219,7 @@ fn a_full_queue_rejects_a_future_instruction_but_not_a_due_one() {
     let events = c.take_rm_events();
     assert!(events.iter().any(|e| matches!(
         e,
-        RmEvent::InstructionRejected { id, kind: MessageKind::FrbcInstruction }
-            if id.as_str() == "second"
+        RmEvent::InstructionRejected(i) if i.id == "second"
     )));
     assert_eq!(due(&events), vec!["immediate"]);
     assert_eq!(
@@ -238,7 +236,7 @@ fn a_full_queue_rejects_a_future_instruction_but_not_a_due_one() {
 }
 
 #[test]
-fn deselecting_clears_the_schedule() {
+fn another_control_type_aborts_what_was_waiting() {
     let mut c = scheduling(8);
     let at = c.now.checked_add(minutes(15)).unwrap();
     instruct(&mut c, "orphan", at);
@@ -251,7 +249,12 @@ fn deselecting_clears_the_schedule() {
     assert_eq!(c.rm.scheduled().len(), 0);
     c.advance(minutes(15));
     assert!(due(&c.take_rm_events()).is_empty());
-    assert!(statuses(&mut c).is_empty(), "cleared without an answer");
+    assert_eq!(
+        statuses(&mut c),
+        vec![("orphan".into(), InstructionStatus::Aborted)],
+        "the manager is not left waiting for it"
+    );
+    c.assert_no_refusals();
 }
 
 #[test]
@@ -260,7 +263,7 @@ fn closing_clears_the_schedule() {
     let at = c.now.checked_add(minutes(15)).unwrap();
     instruct(&mut c, "orphan", at);
 
-    c.rm.transport_closed(c.now);
+    c.rm.transport_closed();
     assert_eq!(c.rm.scheduled().len(), 0);
     assert_eq!(c.rm.poll_timeout(), None);
     c.advance(minutes(15));
@@ -294,7 +297,7 @@ fn a_refusal_names_the_message_and_the_instruction() {
     let mut bad = charge("bad", 0.5, c.now);
     bad.message_id = Id::parse("m-bad").unwrap();
     bad.operation_mode = Id::parse("no-such-mode").unwrap();
-    let text = s2_kit::codec::encode(&Message::from(bad));
+    let text = s2_kit::codec::encode(&Message::from(bad)).unwrap();
     c.rm.handle_text(&text, c.now);
 
     let refused = c
@@ -335,4 +338,111 @@ fn a_refusal_names_the_message_and_the_instruction() {
         })
         .expect("refused");
     assert_eq!(refused, (Some(Id::parse("m-broken").unwrap()), None));
+}
+
+/// The battery's cooldown timer, running until `at`, while it discharges.
+fn discharging_until(c: &mut Conversation, at: Timestamp) {
+    let mode = frbc::ActuatorStatus::builder()
+        .actuator_id(Id::parse("actuator1").unwrap())
+        .active_operation_mode_id(Id::parse("discharge").unwrap())
+        .operation_mode_factor(1.0)
+        .build();
+    c.rm.send(mode, c.now).unwrap();
+    cooldown(c, at);
+}
+
+fn cooldown(c: &mut Conversation, at: Timestamp) {
+    let timer = frbc::TimerStatus::builder()
+        .timer_id(Id::parse("cooldown").unwrap())
+        .actuator_id(Id::parse("actuator1").unwrap())
+        .finished_at(at)
+        .build();
+    c.rm.send(timer, c.now).unwrap();
+    c.pump();
+}
+
+fn idle(id: &'static str, at: Timestamp) -> frbc::Instruction {
+    let mut idle = charge(id, 0.0, at);
+    idle.message_id = Id::generate();
+    idle.operation_mode = Id::parse("idle").unwrap();
+    idle
+}
+
+#[test]
+fn a_timer_that_ends_before_the_execution_time_does_not_block() {
+    let mut c = scheduling(8);
+    let t = |m| c.now.checked_add(minutes(m)).unwrap();
+    let (ends, runs) = (t(10), t(15));
+    discharging_until(&mut c, ends);
+
+    c.cem.instruct(idle("planned", runs), c.now).unwrap();
+    c.pump();
+    let waiting = c.rm.scheduled().next().unwrap();
+    assert!(
+        waiting.explanation.is_actionable(),
+        "{}",
+        waiting.explanation
+    );
+
+    c.advance(minutes(15));
+    assert_eq!(due(&c.take_rm_events()), vec!["planned"]);
+    c.assert_no_refusals();
+}
+
+#[test]
+fn an_instruction_that_cannot_run_when_due_is_rejected_not_started() {
+    let mut c = scheduling(8);
+    let t = |m| c.now.checked_add(minutes(m)).unwrap();
+    let (ends, runs, later) = (t(10), t(15), t(60));
+    discharging_until(&mut c, ends);
+    c.cem.instruct(idle("blocked", runs), c.now).unwrap();
+    c.pump();
+    // The battery keeps discharging, and the timer is started again.
+    cooldown(&mut c, later);
+    let _ = c.take_rm_events();
+
+    c.advance(minutes(15));
+    let events = c.take_rm_events();
+    assert!(due(&events).is_empty());
+    let rejected = events.iter().find_map(|e| match e {
+        RmEvent::InstructionRejected(i) => Some(i),
+        _ => None,
+    });
+    assert_eq!(rejected.expect("told why").explanation.blocked_by.len(), 1);
+    assert_eq!(
+        statuses(&mut c),
+        vec![
+            ("blocked".into(), InstructionStatus::Accepted),
+            ("blocked".into(), InstructionStatus::Rejected),
+        ]
+    );
+}
+
+#[test]
+fn overdue_work_is_done_before_new_input_and_in_time_order() {
+    // Nobody called `handle_timeout` for an hour, as on a suspended laptop. A description
+    // took effect in that time, and then an instruction fell due.
+    let mut c = scheduling(8);
+    let t = |m| c.now.checked_add(minutes(m)).unwrap();
+    let (second, third, runs, woken) = (t(10), t(20), t(30), t(60));
+    for (id, at, max) in [("later", third, 3000.0), ("sooner", second, 1000.0)] {
+        let mut system = battery_system(at);
+        system.message_id = Id::parse(id).unwrap();
+        system.actuators[0].operation_modes[1].elements[0].power_ranges[0].end_of_range = max;
+        c.rm.send(system, c.now).unwrap();
+    }
+    c.pump();
+    instruct(&mut c, "planned", runs);
+    let _ = c.take_rm_events();
+
+    c.now = woken;
+    let text = r#"{"message_type":"SelectControlType","message_id":"again","control_type":"FILL_RATE_BASED_CONTROL"}"#;
+    c.rm.handle_text(text, c.now);
+    let events = c.take_rm_events();
+    let RmEvent::Due(planned) = &events[2] else {
+        panic!("{events:?}");
+    };
+    // Half of the *later* description's 3 kW, although that one was sent first.
+    assert_eq!(planned.explanation.electric_power(), Some(1500.0));
+    assert!(matches!(events[3], RmEvent::Ready { .. }), "{events:?}");
 }

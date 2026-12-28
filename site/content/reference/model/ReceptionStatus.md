@@ -1,7 +1,8 @@
 +++
 title = "ReceptionStatus"
-description = "Indicates whether a message was received successfully."
+description = "Indicates whether a message was received successfully. ReceptionStatus in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "ReceptionStatus — S2 data model"
 generated = true
 +++
 

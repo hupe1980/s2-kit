@@ -18,7 +18,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// A span of time in whole milliseconds, as `S2J schemas/Duration` defines it.
 ///
 /// The schema gives `minimum: 0`, so a duration is unsigned — S2 never expresses a
-/// negative span.
+/// negative span. A whole number written as a float (`1000.0`, `1e3`) is accepted: JSON
+/// has one number type, and JSON Schema calls any number without a fraction an integer.
 ///
 /// ```
 /// use s2_kit::types::Duration;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// assert_eq!(d.as_secs_f64(), 3600.0);
 /// assert_eq!(serde_json::to_string(&d).unwrap(), "3600000");
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 #[serde(transparent)]
 pub struct Duration(u64);
 
@@ -110,6 +111,43 @@ impl fmt::Display for Duration {
     }
 }
 
+impl<'de> Deserialize<'de> for Duration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, Unexpected};
+
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Duration;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a whole number of milliseconds, 0 or more")
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> Result<Duration, E> {
+                Ok(Duration(v))
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> Result<Duration, E> {
+                u64::try_from(v)
+                    .map(Duration)
+                    .map_err(|_| E::invalid_value(Unexpected::Signed(v), &self))
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                clippy::float_cmp
+            )] // whole, and inside the range where every whole number is exact
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Duration, E> {
+                const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+                if (0.0..=EXACT).contains(&v) && v as u64 as f64 == v {
+                    Ok(Duration(v as u64))
+                } else {
+                    Err(E::invalid_value(Unexpected::Float(v), &self))
+                }
+            }
+        }
+        deserializer.deserialize_u64(Visitor)
+    }
+}
+
 impl From<Duration> for core::time::Duration {
     fn from(d: Duration) -> Self {
         Self::from_millis(d.0)
@@ -181,7 +219,7 @@ pub enum InvalidTimestamp {
         /// Which field.
         field: &'static str,
     },
-    /// The instant cannot be represented.
+    /// The instant is outside the years 0000 to 9999 in UTC, so it could not be written back.
     #[error("the date-time is outside the representable range")]
     OutOfRange,
 }
@@ -342,6 +380,12 @@ impl Timestamp {
         }
     }
 
+    /// Whether RFC 3339 has a spelling for it, which has four digits for the year.
+    const fn is_writable(self) -> bool {
+        // 0000-01-01T00:00:00Z and 9999-12-31T23:59:59Z.
+        -62_167_219_200 <= self.secs && self.secs <= 253_402_300_799
+    }
+
     /// Parse an RFC 3339 date-time.
     pub fn parse(s: &str) -> Result<Self, InvalidTimestamp> {
         parse_rfc3339(s)
@@ -372,8 +416,7 @@ impl fmt::Display for Timestamp {
         if (0..=9999).contains(&y) {
             write!(f, "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")?;
         } else {
-            // RFC 3339 has no spelling for these; emit an extended year rather than a
-            // wrong one, so a round trip through our own parser still fails loudly.
+            // RFC 3339 has no spelling for these, so they never reach the wire.
             write!(f, "{y:+}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")?;
         }
         let n = self.nanos;
@@ -406,6 +449,11 @@ impl FromStr for Timestamp {
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use alloc::string::ToString;
+        if !self.is_writable() {
+            return Err(serde::ser::Error::custom(alloc::format!(
+                "{self} is outside the years 0000 to 9999 that RFC 3339 can write"
+            )));
+        }
         serializer.serialize_str(&self.to_string())
     }
 }
@@ -558,7 +606,11 @@ fn parse_rfc3339(s: &str) -> Result<Timestamp, InvalidTimestamp> {
         })
         .and_then(|s| s.checked_sub(offset_secs))
         .ok_or(InvalidTimestamp::OutOfRange)?;
-    Ok(Timestamp { secs, nanos })
+    let instant = Timestamp { secs, nanos };
+    if !instant.is_writable() {
+        return Err(InvalidTimestamp::OutOfRange); // the offset pushed it out
+    }
+    Ok(instant)
 }
 
 const fn is_leap(y: i64) -> bool {
@@ -1072,5 +1124,34 @@ mod tests {
     fn size_is_what_we_promised() {
         assert_eq!(core::mem::size_of::<Timestamp>(), 16);
         assert_eq!(core::mem::size_of::<Duration>(), 8);
+    }
+
+    #[test]
+    fn a_whole_number_of_milliseconds_may_be_written_as_a_float() {
+        let parse = |s: &str| serde_json::from_str::<Duration>(s);
+        for text in ["1000", "1000.0", "1e3", "10.0e2"] {
+            assert_eq!(parse(text).unwrap(), Duration::from_secs(1), "{text}");
+        }
+        assert_eq!(parse("-0").unwrap(), Duration::ZERO);
+        for text in ["1.5", "-1", "-1.0", "1e40", "\"1\"", "null"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_instant_without_an_rfc_3339_spelling_is_refused_both_ways() {
+        let last: Timestamp = "9999-12-31T23:59:59Z".parse().unwrap();
+        let first: Timestamp = "0000-01-01T00:00:00Z".parse().unwrap();
+        for fine in [first, last] {
+            assert!(serde_json::to_string(&fine).is_ok());
+        }
+        let after = last.checked_add(Duration::from_secs(1)).unwrap();
+        let before = first.checked_sub(Duration::from_secs(1)).unwrap();
+        for bad in [before, after] {
+            assert!(serde_json::to_string(&bad).is_err(), "{bad}");
+        }
+        for text in ["0000-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"] {
+            assert_eq!(Timestamp::parse(text), Err(InvalidTimestamp::OutOfRange));
+        }
     }
 }

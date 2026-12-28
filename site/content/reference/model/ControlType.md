@@ -1,7 +1,8 @@
 +++
 title = "ControlType"
-description = "Describes a resource's control type(s)."
+description = "Describes a resource's control type(s). ControlType in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "ControlType — S2 data model"
 generated = true
 +++
 

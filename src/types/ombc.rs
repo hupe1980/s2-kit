@@ -64,14 +64,6 @@ impl SystemDescription {
     pub fn timer(&self, id: &Id) -> Option<&Timer> {
         self.timers.iter().find(|t| t.id == *id)
     }
-
-    /// The transition from `from` to `to`, if one is described.
-    #[must_use]
-    pub fn transition(&self, from: &Id, to: &Id) -> Option<&Transition> {
-        self.transitions
-            .iter()
-            .find(|t| t.from == *from && t.to == *to)
-    }
 }
 
 /// Which mode the device is in, and how far into it.
@@ -172,18 +164,6 @@ mod tests {
             timers: Vec::new(),
         };
         assert!(system.operation_mode(&Id::new_const("reduced")).is_some());
-        assert!(
-            system
-                .transition(&Id::new_const("off"), &Id::new_const("reduced"))
-                .is_some()
-        );
-        // There is no transition the other way, which the state machine is entitled to
-        // say and a CEM is expected to respect.
-        assert!(
-            system
-                .transition(&Id::new_const("reduced"), &Id::new_const("off"))
-                .is_none()
-        );
     }
 
     #[test]

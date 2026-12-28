@@ -1,7 +1,8 @@
 +++
 title = "PowerForecastValue"
-description = "Specifies the expected power value for a specific commodity/quantitiy."
+description = "Specifies the expected power value for a specific commodity/quantitiy. PowerForecastValue in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "PowerForecastValue — S2 data model"
 generated = true
 +++
 

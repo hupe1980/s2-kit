@@ -2,6 +2,7 @@
 title = "DDBC.TimerStatus"
 description = "The DDBC.TimerStatus type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "DDBC.TimerStatus — S2 data model"
 generated = true
 +++
 

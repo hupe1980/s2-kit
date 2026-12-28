@@ -1,18 +1,12 @@
 //! [`Id`] — the S2 identifier type.
 //!
 //! `S2J schemas/ID` defines an identifier as a **string** matching
-//! `[a-zA-Z0-9\-_:]{2,64}`. Its description says "An identifier expressed as a UUID",
-//! which is not what the pattern says and not what the standard's own examples use —
-//! the EV and heat-pump walkthroughs identify actuators as `"actuator1"` and operation
-//! modes as `"om1"`. The pattern is the contract (see erratum E1), so
-//! `Id` is a validated string and UUID generation is a convenience rather than a
-//! requirement.
+//! `[a-zA-Z0-9\-_:]{2,64}`. Its description says "An identifier expressed as a UUID", but
+//! the standard's own examples use `"actuator1"` and `"om1"`. The pattern decides
+//! (erratum E1), so `Id` is a validated string and a UUID is only one way to make one.
 //!
-//! Because the pattern caps an identifier at 64 ASCII characters, `Id` is an inline
-//! fixed buffer: [`Copy`], allocation-free and usable without `alloc`. A Resource
-//! Manager describes its actuators once and then resolves every instruction against the
-//! identifiers it generated, so ids are copied constantly and should not be a field of
-//! `.clone()` calls.
+//! At most 64 ASCII characters fit an inline buffer, so `Id` is [`Copy`] and never
+//! allocates.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -142,10 +136,14 @@ impl Id {
     /// The identifier as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        let used = self.bytes.get(..self.len as usize).unwrap_or(&[]);
-        // Only bytes that passed `is_legal_byte` are ever stored, and all of them are
-        // ASCII, so this cannot fail.
-        core::str::from_utf8(used).unwrap_or("")
+        // Only ASCII is ever stored, so this cannot fail.
+        core::str::from_utf8(self.used()).unwrap_or("")
+    }
+
+    /// The bytes in use. Comparing these orders identifiers as `str` does, without
+    /// checking UTF-8 again.
+    fn used(&self) -> &[u8] {
+        self.bytes.get(..self.len as usize).unwrap_or(&[])
     }
 
     /// How many characters the identifier has.
@@ -233,7 +231,7 @@ impl core::borrow::Borrow<str> for Id {
 
 impl PartialEq for Id {
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.used() == other.used()
     }
 }
 
@@ -259,7 +257,7 @@ impl PartialOrd for Id {
 
 impl Ord for Id {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.as_str().cmp(other.as_str())
+        self.used().cmp(other.used())
     }
 }
 

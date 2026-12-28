@@ -2,6 +2,7 @@
 title = "PPBC.EndInterruptionInstruction"
 description = "The PPBC.EndInterruptionInstruction type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "PPBC.EndInterruptionInstruction — S2 data model"
 generated = true
 +++
 

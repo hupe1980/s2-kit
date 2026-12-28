@@ -1,7 +1,8 @@
 +++
 title = "PowerForecastElement"
-description = "Specifies power forecast values valid for a duration."
+description = "Specifies power forecast values valid for a duration. PowerForecastElement in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "PowerForecastElement — S2 data model"
 generated = true
 +++
 

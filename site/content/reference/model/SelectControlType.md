@@ -1,7 +1,8 @@
 +++
 title = "SelectControlType"
-description = "Activates a Control Type for this session."
+description = "Activates a Control Type for this session. SelectControlType in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "SelectControlType — S2 data model"
 generated = true
 +++
 

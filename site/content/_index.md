@@ -1,108 +1,91 @@
 +++
 title = "s2-kit"
-description = "The S2 energy flexibility standard (EN 50491-12-2) in Rust: a data model proven against the official JSON schemas, a rule-numbered semantic validator, sans-I/O session engines for both CEM and RM, and S2 Connect from discovery to an authorised WebSocket."
+description = "Rust library for the S2 energy flexibility standard (EN 50491-12-2): data model, semantic validator, session engines for Resource Manager and CEM, and S2 Connect."
 template = "index.html"
+
+[[extra.faq]]
+q = "What is the S2 standard?"
+a = "S2 (EN 50491-12-2, internationally IEC 63402-2-2) is the European standard for communicating energy flexibility inside a building. A Resource Manager describes how a device can behave, and a Customer Energy Manager chooses among those options."
+
+[[extra.faq]]
+q = "What is the difference between a CEM and a Resource Manager?"
+a = "A Resource Manager (RM) represents one device, such as a battery, an EV charger or a heat pump, and publishes its flexibility. The Customer Energy Manager (CEM) talks to all Resource Managers, optimises across them and sends instructions. A Resource Manager may refuse an instruction."
+
+[[extra.faq]]
+q = "Which S2 control type fits my device?"
+a = "FRBC (fill rate) fits anything that stores: batteries, EVs, heat pumps with a tank. PEBC (power envelope) fits devices that can be limited, such as PV inverters. PPBC (power profile) fits a fixed programme that can be shifted, such as a washing machine. OMBC (operation mode) fits devices that can hold a setting for any length of time, such as a generator, and DDBC (demand driven) fits devices that must meet a demand in more than one way, such as a hybrid heat pump."
+
+[[extra.faq]]
+q = "What is S2 Connect?"
+a = "S2 Connect is the specification for running S2 over IP networks. It covers discovery with DNS-SD, pairing with a token the user carries from one device to the other, session initiation, and the secure WebSocket that S2 JSON messages travel over."
+
+[[extra.faq]]
+q = "How does s2-kit differ from the official s2energy crate?"
+a = "s2-kit speaks S2 JSON v1.0.0 as well as 0.0.2-beta, accepts every identifier the schema allows instead of UUIDs only, and adds a semantic validator, a transcript analyzer and session engines for both roles. It reads all 43 messages of the standard's published walkthroughs; s2energy reads 18."
+
+[[extra.faq]]
+q = "Does s2-kit run on embedded devices?"
+a = "Yes. The core and the S2 Connect protocol are no_std + alloc and build for thumbv7em-none-eabihf, riscv32imac and wasm32. The message model depends on four crates."
+
+[[extra.faq]]
+q = "Can I check another S2 implementation with it?"
+a = "Yes. The s2-kit command-line tool validates single messages and replays recorded conversations, and names the rule behind every finding. It works on the output of any implementation."
 +++
-
-## What S2 is
-
-**S2** — formally **EN 50491-12-2**, internationally IEC 63402-2-2 — is the European
-standard for communicating *energy flexibility* between a **Customer Energy Manager**
-(CEM) and a **Resource Manager** (RM). A battery, an EV charger, a heat pump or a PV inverter
-describes **how** it can behave; the energy manager decides **why** it should.
-
-The standard's image is a menu: the resource writes it, the manager orders from it, and the
-resource may always refuse. S2 is not a remote control.
-
-<div class="grid">
-<div>
-
-### Five control types
-
-Five shapes of flexibility: **PEBC** (stay inside a power envelope), **PPBC** (run this sequence, when
-you like), **OMBC** (pick one of these operation modes), **FRBC** (fill a buffer at a
-rate), **DDBC** (meet a demand). A heat pump with a hot-water tank is FRBC; a washing
-machine is PPBC.
-
-</div>
-<div>
-
-### Two specifications
-
-**S2 JSON** is the data model and protocol: 36 messages, control-type selection, reception
-statuses, revocation, validity windows, timers. **S2 Connect** is discovery, pairing, and
-an authorised WebSocket.
-
-</div>
-<div>
-
-### Why a library
-
-Other implementations stop at *parse, acknowledge, dispatch*, and every application
-rebuilds the state table, revocation, timers, instruction resolution and scheduling,
-each differently.
-
-</div>
-</div>
 
 ## What s2-kit gives you
 
 <div class="grid">
 <div>
 
-### A model that is provably the wire
+### A model checked against the schemas
 
-Hand-written types, **proven against the official JSON schemas in CI, in both
-directions**, with every field the standard documents present.
+Rust types for all 36 messages, compared with the official JSON schemas in CI, in both
+directions.
 
 </div>
 <div>
 
 ### A semantic validator
 
-Numbered rules, each quoting the sentence it implements and fired by a test. The rule id
-travels in every failing `ReceptionStatus`, and `s2-kit replay` runs the catalogue over a
-recorded conversation.
+[Numbered rules](@/reference/rules.md) for what JSON Schema cannot say, each with its source.
+The rule id travels in every refusal.
 
 </div>
 <div>
 
 ### Session engines for both roles
 
-Sans-I/O: no sockets, clock or tasks. Every engine takes `now`, so every timeout and
-validity window is an ordinary unit test.
+Acknowledgements, state table, validity windows, timers and scheduling, without sockets or
+a clock of their own.
 
 </div>
 <div>
 
-### S2 Connect, end to end
+### S2 Connect, client and server
 
-DNS-SD discovery, the HMAC challenge–response bound to the certificate, per-pairing
-tokens with two-phase rotation, and an `axum` endpoint through to the WebSocket, tested
-over real TLS.
-
-</div>
-<div>
-
-### Tested against implementations it did not write
-
-The official crate is linked and round-tripped against; the official example Resource
-Managers are talked to over a real socket. The official crate cannot read 25 of the 43
-messages in the standard's own walkthroughs; `s2-kit` reads all of them.
+DNS-SD discovery, certificate-bound pairing, token rotation, and an `axum` endpoint through
+to the WebSocket.
 
 </div>
 <div>
 
-### Fits your stack
+### Tested against other implementations
 
-Rust 1.88, `no_std + alloc`, `wasm32`. The message model alone depends on four crates.
-Times convert to `jiff` 1 and `time`. Exactly one TLS provider, or yours. Decimals of up
-to 15 digits come back as written.
+Every `0.0.2-beta` message is read back through the official crate, and the official example
+Resource Managers are driven over a real socket.
+
+</div>
+<div>
+
+### Small and portable
+
+Rust 1.88, `no_std + alloc`, `wasm32`. Conversions for `jiff` and `time`. One TLS provider,
+or yours.
 
 </div>
 </div>
 
-## Ten lines
+## Quick start
 
 ```rust
 use s2_kit::prelude::*;
@@ -126,11 +109,10 @@ assert_eq!(hello.kind, MessageKind::Handshake);
 
 ## Where to go next
 
-- **[Get started](@/docs/getting-started.md)** — install it and run a conversation with no
-  network at all.
-- **[Guide](@/docs/_index.md)** — validation, sessions, and S2 Connect explained.
-- **[Rule catalogue](@/reference/rules.md)** — every rule and its source.
+- **[Getting started](@/docs/getting-started.md)** — install it and run a conversation
+  without a network.
+- **[Sessions](@/docs/sessions.md)** and **[S2 Connect](@/docs/connect.md)** — build a
+  device or an energy manager.
+- **[Validation](@/docs/validation.md)** — check messages and transcripts.
 - **[Conformance](@/reference/conformance.md)** — what is implemented, and what is not
   claimed.
-- **[Errata](@/docs/errata.md)** — the rough edges found in the specification, and how
-  they are handled.

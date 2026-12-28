@@ -1,15 +1,17 @@
 +++
 title = "Sessions"
-description = "The S2 session engines in s2-kit: synchronous acknowledgements that cannot deadlock, resolved instructions, validity windows and timers, and driving a whole fleet from one timer."
+description = "Run an S2 session as Resource Manager or CEM in Rust: acknowledgements, resolved and scheduled instructions, validity windows, timers and reconnecting."
 weight = 30
+[extra]
+seo_title = "S2 sessions in Rust: Resource Manager and CEM"
 +++
 
 S2 is not request/response. Both sides send when they have something to say, every
 message must be acknowledged, and state accumulates: the active control type, the
 descriptions in force, outstanding instructions, timers blocking transitions.
 
-`RmSession` and `CemSession` hold that state. Both are built on one core, so a CEM and an
-RM from this crate can be wired back to back in memory.
+`RmSession` and `CemSession` hold that state. Both are the same engine, `Session<Role>`, so
+a CEM and an RM from this crate can be wired back to back in memory.
 
 ## Acknowledgements cannot deadlock
 
@@ -19,7 +21,22 @@ implementation that *awaits* the acknowledgement it owes can deadlock.
 s2-kit chooses the status **inside `handle_text`**, synchronously, from the codec, the
 state table and the validator. Nothing is held across an `await`. Every message sent
 enters a ledger with a deadline; the matching acknowledgement resolves it, and a passed
-deadline produces an **event**, not a stall.
+deadline produces an **event**, not a stall. An answer that comes late still counts.
+
+A refused message has no effect: what it published is withdrawn, and what it replaced is
+back in force. After `TEMPORARY_ERROR` the same message may be sent again.
+
+To refuse a message on your own grounds, such as a full disk, set a policy:
+
+```rust
+use s2_kit::prelude::*;
+
+let mut cem = CemSession::new(CemConfig::default());
+cem.set_inbound_policy(|message: &Message| {
+    let busy = matches!(message, Message::PowerForecast(_));
+    busy.then(|| Refusal::Temporary("storage is busy".into()))
+});
+```
 
 ## Instructions arrive resolved
 
@@ -49,8 +66,9 @@ schedule instead:
 
 - `ACCEPTED` on receipt; `STARTED` and `RmEvent::Due` when it is due.
 - `REVOKED` when the CEM revokes one still waiting.
-- `REJECTED` and `RmEvent::InstructionRejected` beyond the bound.
-- Cleared on `SelectControlType` and on close.
+- `REJECTED` and `RmEvent::InstructionRejected` beyond the bound, or when the instruction
+  can no longer be carried out once it is due.
+- `ABORTED` for those still waiting when the CEM selects another control type.
 
 `poll_timeout` includes the next due time.
 
@@ -62,44 +80,70 @@ schedule instead:
   handshake completes, because no schema has been agreed. A session opened
   `pre_negotiated` (what S2 Connect gives you) skips that row.
 - **Validity windows.** A description with a future `valid_from` is scheduled and takes
-  effect at that moment; `poll_timeout` returns it.
+  effect at that moment; `poll_timeout` returns it. What is due always runs before the next
+  message is judged.
 - **Timers.** A blocked transition is reported with the timer's name. Timers are keyed by
   **actuator and timer**, since a timer identifier is unique only within its actuator.
-- **Revocation.** Withdrawn objects stop being valid references. A system description has
+- **The control type.** Descriptions, constraints and timers belong to the active control
+  type and are forgotten when it changes.
+- **Revocation.** Only the side that published an object can withdraw it. A system description has
   no `id`, so its `message_id` stands in — withdrawing one you have already replaced
   leaves the replacement alone.
 
-All of it is bounded: 4096 tracked identifiers, and 16 descriptions queued for a future
-`valid_from` (whole messages, not identifiers).
+All of it is bounded: 64 constraints or profiles of a kind, 16 descriptions waiting for
+their `valid_from`, 1024 identifiers. Expired constraints and profiles go first.
+
+## When the connection ends
+
+`Closed` is always the last event. Its `control_type` is the one that was active. S2 leaves
+it to the device what to do without a manager, so this is where a Resource Manager applies
+its own fail-safe: a safe operation mode, or the limits it falls back to.
 
 ## Driving a fleet
 
-A Customer Energy Manager talks to every flexible device in a building. A `SessionSet`
-gives the event loop one deadline for all of them:
+One session is one resource. A Customer Energy Manager keeps one per device and wakes at
+the earliest deadline:
 
 ```rust
+use std::collections::BTreeMap;
 use s2_kit::prelude::*;
-use s2_kit::session::SessionSet;
 
-let mut fleet: SessionSet<String, CemSession> = SessionSet::new();
-fleet.insert("battery".into(), CemSession::new(CemConfig::default()));
-fleet.insert("heatpump".into(), CemSession::new(CemConfig::default()));
-fleet.open_all(Timestamp::now());
+let mut fleet: BTreeMap<&str, CemSession> = BTreeMap::new();
+fleet.insert("battery", CemSession::new(CemConfig::default()));
+fleet.insert("heat pump", CemSession::new(CemConfig::default()));
 
-// One deadline for the whole fleet, and one sweep that serves every session due.
-if let Some(deadline) = fleet.poll_timeout() {
-    fleet.handle_timeout(deadline);
+let now = Timestamp::now();
+for session in fleet.values_mut() {
+    session.open(now);
 }
-// The key is cloned, so a drain can be acted on: write the frame to the socket you
-// look up by that key, or close the session that just emitted it.
-for (device, out) in fleet.drain_transmit() {
-    let _ = fleet.get_mut(&device);
-    let _ = out;
+let next_wake = fleet.values().filter_map(CemSession::poll_timeout).min();
+assert!(next_wake.is_some_and(|at| at > now));
+```
+
+With `tokio`, one `io::Driver` per device in its own task does the same.
+
+## A connection with `tokio`
+
+`io::Driver` pumps a session over any `TextTransport`. `step` may be dropped at any await
+without losing or repeating a frame, so it can sit in a `select!` beside your own work.
+Every write has a deadline, and whatever ends the connection arrives as `Closed`:
+
+```rust,ignore
+loop {
+    tokio::select! {
+        () = driver.step(&mut session) => {}
+        _ = measurements.tick() => { session.send(measurement(), Timestamp::now())?; }
+    }
+    while let Some(event) = session.poll_event() {
+        if let RmEvent::Closed { reconnect_after, .. } = event {
+            return Ok(reconnect_after);
+        }
+    }
 }
 ```
 
-Both roles implement the `Session` trait, so a gateway fronting many devices and a manager
-driving many are the same code.
+The `battery_service` example is a complete Resource Manager built this way, with
+reconnection.
 
 ## Metrics
 
@@ -110,12 +154,9 @@ let stats = session.stats();
 metrics.gauge("s2.refused", stats.refused);
 metrics.gauge("s2.nacked", stats.nacked);
 metrics.gauge("s2.ack_timeouts", stats.ack_timeouts);
-// The slowest round trip, not the mean: a mean hides the one peer that takes four seconds.
+// The slowest round trip. For the mean, see `mean_ack_latency_ms()`.
 metrics.gauge("s2.ack_latency_max_ms", stats.ack_latency_max_ms);
 ```
-
-The *sum* of round trips is stored, so it can be added up across a fleet;
-`mean_ack_latency_ms()` is derived from it.
 
 ## Reconnecting
 
@@ -136,11 +177,11 @@ loop {
 
 Without it every close recommends at most two seconds.
 
-## An idle session goes quiet
+## Keep identifiers stable
 
-A session that is never spoken to again reaches a state where `poll_timeout` returns
-`None`, and its deadlines never go backwards. Both properties are tested by driving each
-engine from nothing but its own clock.
+Give actuators, operation modes and timers the same `id` every time you describe the same
+device. The standard does not ask for it, but a manager that learns how a mode behaves can
+keep what it learned across reconnects.
 
 ## Performance
 
@@ -148,9 +189,9 @@ On an M-series laptop, per message:
 
 | | small (`FRBC.StorageStatus`) | large (10-mode `FRBC.SystemDescription`) |
 |---|---|---|
-| decode | 0.40 µs | 6.9 µs |
-| validate | 0.07 µs | 5.4 µs |
+| decode | 0.15 µs | 3.3 µs |
+| validate | under 0.01 µs | 0.25 µs |
 | encode | 0.09 µs | 2.0 µs |
-| **`handle_text` end to end** | **1.1 µs** | |
+| **`handle_text` end to end** | **0.66 µs** | |
 
-A full handshake is 12 µs.
+A full handshake is 9 µs.

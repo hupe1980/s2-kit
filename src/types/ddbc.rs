@@ -82,14 +82,6 @@ impl ActuatorDescription {
     pub fn timer(&self, id: &Id) -> Option<&Timer> {
         self.timers.iter().find(|t| t.id == *id)
     }
-
-    /// The transition from `from` to `to`, if one is described.
-    #[must_use]
-    pub fn transition(&self, from: &Id, to: &Id) -> Option<&Transition> {
-        self.transitions
-            .iter()
-            .find(|t| t.from == *from && t.to == *to)
-    }
 }
 
 /// Expected demand over one slice of time.

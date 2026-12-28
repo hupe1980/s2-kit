@@ -2,6 +2,7 @@
 title = "Timer"
 description = "The Timer type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "Timer — S2 data model"
 generated = true
 +++
 

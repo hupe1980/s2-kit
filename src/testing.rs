@@ -1,13 +1,8 @@
 //! A harness for driving both engines against each other, on a virtual clock.
 //!
-//! Because the sessions are deterministic and take `now` as a parameter, a whole
-//! conversation — handshake, control-type selection, a description, an instruction, a
-//! lost acknowledgement, a timer expiring — is an ordinary unit test that runs in
-//! microseconds. [`Conversation`] wires a [`RmSession`] and a [`CemSession`] back to
-//! back through an in-memory pipe and records everything that crosses it.
-//!
-//! **Every message crosses the wire format on the way**, so what is under test is the
-//! encoding as well as the logic.
+//! [`Conversation`] wires a [`RmSession`] and a [`CemSession`] back to back through an
+//! in-memory pipe and records everything that crosses it. Every message is encoded and
+//! decoded on the way.
 //!
 //! ```
 //! use s2_kit::prelude::*;
@@ -21,6 +16,7 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::message::{Message, MessageKind};
@@ -79,8 +75,8 @@ pub struct TranscriptEntry {
     pub at: Timestamp,
     /// Which way.
     pub direction: Direction,
-    /// What it was.
-    pub kind: MessageKind,
+    /// What it was, or `None` for a `message_type` this crate does not know.
+    pub kind: Option<MessageKind>,
     /// The bytes.
     pub text: String,
 }
@@ -128,10 +124,10 @@ impl TranscriptEntry {
         let at = value.get("t")?.as_str()?.parse().ok()?;
         let direction = Direction::parse(value.get("dir")?.as_str()?)?;
         let text = value.get("msg")?.to_string();
-        // The kind is derived rather than stored: a transcript records what crossed the
-        // wire, and a `message_type` the reader does not know is exactly the thing a
-        // replay must be able to report rather than refuse to load.
-        let kind = crate::codec::peek(&text).ok().and_then(|p| p.kind)?;
+        // Derived rather than stored: a transcript records what crossed the wire, and a
+        // message the reader does not know is something for a replay to report, not a
+        // line to leave out.
+        let kind = crate::codec::peek(&text).ok().and_then(|p| p.kind);
         Some(Self {
             at,
             direction,
@@ -235,7 +231,7 @@ impl Conversation {
         self.transcript.push(TranscriptEntry {
             at: self.now,
             direction,
-            kind,
+            kind: Some(kind),
             text: text.to_string(),
         });
     }
@@ -301,7 +297,7 @@ impl Conversation {
     pub fn flow(&self) -> Vec<(Direction, MessageKind)> {
         self.transcript
             .iter()
-            .map(|e| (e.direction, e.kind))
+            .filter_map(|e| Some((e.direction, e.kind?)))
             .collect()
     }
 
@@ -550,8 +546,8 @@ pub enum Finding {
         line: usize,
         /// Which way it went.
         direction: Direction,
-        /// What it was.
-        kind: MessageKind,
+        /// What it was, where that could be read.
+        kind: Option<MessageKind>,
         /// What was wrong with it.
         violation: crate::validate::Violation,
     },
@@ -564,8 +560,8 @@ pub enum Finding {
         line: usize,
         /// Which way that message went.
         direction: Direction,
-        /// What it was.
-        kind: MessageKind,
+        /// What it was, where that could be read.
+        kind: Option<MessageKind>,
         /// What the transcript records the peer answering.
         recorded: ReceptionStatusValues,
         /// What this crate would answer.
@@ -584,8 +580,8 @@ pub enum Finding {
         line: usize,
         /// Which way it went.
         direction: Direction,
-        /// What it was.
-        kind: MessageKind,
+        /// What it was, where that could be read.
+        kind: Option<MessageKind>,
         /// Its identifier, which the missing answer should have named.
         message_id: Id,
     },
@@ -629,13 +625,20 @@ impl Finding {
 
 impl core::fmt::Display for Finding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name =
+            |kind: &Option<MessageKind>| kind.map_or("(unknown message)", MessageKind::as_str);
         match self {
             Finding::Violation {
                 line,
                 direction,
                 kind,
                 violation,
-            } => write!(f, "{line:>4} {} {kind}: {violation}", direction.as_str()),
+            } => write!(
+                f,
+                "{line:>4} {} {}: {violation}",
+                direction.as_str(),
+                name(kind)
+            ),
             Finding::StatusDiffers {
                 line,
                 direction,
@@ -646,8 +649,9 @@ impl core::fmt::Display for Finding {
             } => {
                 write!(
                     f,
-                    "{line:>4} {} {kind}: answered {recorded:?}, s2-kit would answer {expected:?}",
-                    direction.as_str()
+                    "{line:>4} {} {}: answered {recorded:?}, s2-kit would answer {expected:?}",
+                    direction.as_str(),
+                    name(kind)
                 )?;
                 match because {
                     Some(why) => write!(f, " ({why})"),
@@ -661,8 +665,9 @@ impl core::fmt::Display for Finding {
                 message_id,
             } => write!(
                 f,
-                "{line:>4} {} {kind}: never answered; no ReceptionStatus names {message_id}",
-                direction.as_str()
+                "{line:>4} {} {}: never answered; no ReceptionStatus names {message_id}",
+                direction.as_str(),
+                name(kind)
             ),
             Finding::UnmatchedAnswer {
                 line,
@@ -713,12 +718,8 @@ impl core::fmt::Display for ReplayReport {
 
 /// Replay a recorded conversation and say where it departs from the standard.
 ///
-/// Three questions, and only the first is one a message-at-a-time validator can answer:
-///
-/// 1. **Is each message legal, given everything before it?** An [`Analyzer`] keeps one
-///    registry fed from both directions, so an instruction naming an actuator nobody
-///    described is a finding rather than a blind spot.
-/// 2. **Did the peer answer as this crate would?** A disagreement is the interop report.
+/// 1. **Is each message legal, given everything before it?** An [`Analyzer`] judges it.
+/// 2. **Did the peer answer as this crate would?**
 /// 3. **Was every message answered at all?**
 ///
 /// The clock is the transcript's own, so a validity window or a timer is replayed where it
@@ -748,9 +749,8 @@ pub fn replay_with(entries: &[TranscriptEntry], mut analyzer: Analyzer) -> Repla
         ..ReplayReport::default()
     };
 
-    // Two indexes, both built in one pass, because the alternative is quadratic and this
-    // is the tool a field capture is fed to. A transcript of a hundred thousand lines is
-    // an ordinary thing to be handed after a week of trouble.
+    // Two indexes, both built in one pass: a field capture can have a hundred thousand
+    // lines, and searching it for every answer is quadratic.
     //
     // * what each side answered, by the identifier it named — an answer may legitimately
     //   arrive several lines after the message it is about;
@@ -759,7 +759,7 @@ pub fn replay_with(entries: &[TranscriptEntry], mut analyzer: Analyzer) -> Repla
     let mut answers: Vec<(Direction, Id, ReceptionStatusValues)> = Vec::new();
     let mut sent: Vec<(Direction, Id)> = Vec::new();
     for entry in entries {
-        if entry.kind == MessageKind::ReceptionStatus {
+        if entry.kind == Some(MessageKind::ReceptionStatus) {
             if let Ok(Message::ReceptionStatus(status)) = crate::codec::decode(&entry.text) {
                 answers.push((entry.direction, status.subject_message_id, status.status));
             }
@@ -769,7 +769,9 @@ pub fn replay_with(entries: &[TranscriptEntry], mut analyzer: Analyzer) -> Repla
             sent.push((entry.direction, id));
         }
     }
-    answers.sort_unstable_by_key(|(direction, subject, _)| (*direction, *subject));
+    // Stable, so that the answers to a message sent more than once stay in order.
+    answers.sort_by_key(|(direction, subject, _)| (*direction, *subject));
+    let mut read = alloc::collections::BTreeMap::new();
     sent.sort_unstable();
 
     for (index, entry) in entries.iter().enumerate() {
@@ -810,12 +812,16 @@ pub fn replay_with(entries: &[TranscriptEntry], mut analyzer: Analyzer) -> Repla
         let Some(message_id) = message.id() else {
             continue;
         };
-        // The answer must come back the other way.
+        // The answer must come back the other way, and the second sending of a message
+        // that was refused for now has the second answer.
+        let key = (entry.direction.other(), message_id);
+        let first = answers.partition_point(|(d, s, _)| (*d, *s) < key);
+        let nth: &mut usize = read.entry(key).or_insert(0);
         let recorded = answers
-            .binary_search_by_key(&(entry.direction.other(), message_id), |(d, s, _)| (*d, *s))
-            .ok()
-            .and_then(|i| answers.get(i))
+            .get(first + *nth)
+            .filter(|(d, s, _)| (*d, *s) == key)
             .map(|(_, _, status)| *status);
+        *nth += 1;
 
         match recorded {
             None => report.findings.push(Finding::Unanswered {
@@ -963,15 +969,8 @@ fn ddbc_actuator() -> ddbc::ActuatorDescription {
 
 /// One of every message, with **every optional field set**.
 ///
-/// The corpus three different checks are run over, and the reason it lives here rather
-/// than in one of them: it is the answer to "show me every message this crate can
-/// produce", which is a thing a consumer writing its own tests wants as much as this
-/// crate does.
-///
-/// * `tests/model_matches_schema.rs` validates each one against the official JSON schema
-///   and requires every component the schema defines to be reachable from one of them;
-/// * `tests/interop_s2energy.rs` requires an independent implementation to read them;
-/// * a consumer can use it to exercise its own handler over the whole message space.
+/// This crate checks them against the official JSON schema and against the official Rust
+/// crate; use them to exercise your own handler over the whole message space.
 ///
 /// Identifiers are short and readable (`actuator1`, `om0`) rather than UUIDs, exactly as
 /// the standard's own worked examples write them — `S2J schemas/ID` is a pattern, not a

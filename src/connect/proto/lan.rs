@@ -1,32 +1,24 @@
 //! The operations only LAN endpoints implement, as wire types.
 //!
 //! `S2C §LAN-LAN only interactions`: "WAN endpoints **cannot** implement these operations.
-//! It is **recommended** that WAN endpoints respond with status code 404." They exist
-//! because a node discovered over DNS-SD is a host and a port and nothing else — these are
-//! what turn it into a brand, a model name and a list a person can choose from.
+//! It is **recommended** that WAN endpoints respond with status code 404." They turn a
+//! discovered host and port into a brand, a model name and a list a person can choose from.
 //!
 //! # None of this is authenticated
 //!
-//! There is no bearer and no challenge here; the only protection is that the server
-//! "**must** check if the request originated from the same subnet" and answer `401`
-//! otherwise. A client cannot verify that a server did so. So everything learned here is
-//! material for a user interface — "pair with *Acme Charger 9000*?" — and never a basis
-//! for a decision. The pairing HMAC is what decides.
+//! The only protection is that the server "**must** check if the request originated from
+//! the same subnet" and answer `401` otherwise. Show what is learned here to a person, and
+//! base no decision on it: the pairing HMAC decides.
 //!
-//! # Long-polling, and why it exists
+//! # Long-polling
 //!
-//! A Resource Manager on constrained hardware may be "purely an HTTPS client" with no
-//! server at all, which makes it unreachable — and pairing has to start somewhere. So it
-//! calls `waitForPairing` on the other endpoint and holds the request open until the
-//! server tells it what to do. That inverts who dials without inverting who is the pairing
-//! server, which is the point.
-
-use alloc::string::String;
-use alloc::vec::Vec;
+//! A Resource Manager may be "purely an HTTPS client", which nobody can dial. It calls
+//! `waitForPairing` on the other endpoint, which holds the request open until it has an
+//! instruction.
 
 use serde::{Deserialize, Serialize};
 
-use super::{EndpointDescription, NodeDescription, NodeId, PairingErrorMessage};
+use super::{EndpointDescription, NodeDescription, NodeId};
 
 /// The body of `POST /v1/preparePairing`.
 ///
@@ -112,17 +104,6 @@ pub struct WaitInstruction {
     pub action: WaitAction,
 }
 
-/// The `400` body of `preparePairing`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PrepareRefused {
-    /// Which of the enumerated reasons.
-    pub error_message: PairingErrorMessage,
-    /// Free text, for a log.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub additional_info: Option<String>,
-}
-
 /// How long a long-polling server may hold a request open.
 ///
 /// `S2C §Long-polling`: "The server **must** always respond within 25 seconds." Twenty,
@@ -133,9 +114,6 @@ pub const LONG_POLL_HOLD: crate::types::Duration = crate::types::Duration::from_
 
 /// How long a long-polling client should wait before giving up on one request.
 pub const LONG_POLL_TIMEOUT: crate::types::Duration = crate::types::Duration::from_secs(30);
-
-/// What `GET /v1/nodes` answers: the descriptions, and nothing else.
-pub type NodeListing = Vec<NodeDescription>;
 
 #[cfg(test)]
 mod tests {

@@ -2,26 +2,9 @@
 //!
 //! `schema/s2-json/` is a verbatim redistribution of
 //! [flexiblepower/s2-json](https://github.com/flexiblepower/s2-json) under the Apache
-//! License 2.0. Two things follow, and both are easy to break by accident:
-//!
-//! * **The licence must travel with the files, unedited.** Apache-2.0 §4(a) requires
-//!   giving recipients a copy of the licence, and §4(b) requires modified files to carry
-//!   prominent notices. Editing the licence itself is neither — it is a violation.
-//! * **The `APPENDIX` at the end of the licence is a template, not a defect.** Every
-//!   correct copy of Apache-2.0 ends with `Copyright [yyyy] [name of copyright owner]` in
-//!   its "How to apply" section, placeholders and all. It looks unfinished, and the
-//!   natural reaction on first seeing it is to fill it in — which would corrupt the
-//!   licence of a project that is not ours. This test exists because that reaction is
-//!   reasonable and wrong.
-//!
-//! Disclosure is by file placement, which is what crates that vendor third-party material
-//! actually do: `ring` ships a `LICENSE-BoringSSL`, `webpki-roots` sets the vendored data's
-//! licence as its own. Here the licence sits beside the files it covers, and
-//! `schema/s2-json/README.md` says whose they are — so there is nothing for the root
-//! README to repeat.
-//!
-//! CI re-vendors from upstream and diffs, which catches tampering too. This runs offline,
-//! so it catches it at `cargo test` rather than at the end of a pipeline.
+//! License 2.0, so the licence must travel with the files, unedited. The placeholders
+//! `Copyright [yyyy] [name of copyright owner]` in its appendix belong there: do not fill
+//! them in.
 
 #![allow(
     clippy::unwrap_used,

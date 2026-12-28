@@ -2,6 +2,7 @@
 title = "FRBC.LeakageBehaviour"
 description = "The FRBC.LeakageBehaviour type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "FRBC.LeakageBehaviour — S2 data model"
 generated = true
 +++
 

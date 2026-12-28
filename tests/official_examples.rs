@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use s2_kit::prelude::*;
 use s2_kit::session::{CemConfig, CemSession, RmConfig, RmSession};
-use s2_kit::validate::{Context, Severity, Validate};
+use s2_kit::validate::{Context, Severity, Validate, rules};
 
 fn fixtures() -> Vec<(String, String)> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/official");
@@ -68,7 +68,7 @@ fn every_documented_example_re_encodes_to_the_same_message() {
     // own output must give back exactly what we read.
     for (name, text) in fixtures() {
         let message = decode(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let ours = encode(&message);
+        let ours = encode(&message).unwrap();
         let again = decode(&ours).unwrap_or_else(|e| panic!("{name} re-encoded: {e}"));
         assert_eq!(again, message, "{name} did not survive a round trip");
     }
@@ -144,8 +144,12 @@ fn every_example_is_answered_by_a_session_rather_than_merely_parsed() {
                     bring_cem_to(&mut cem, control_type, now);
                 }
                 let inbound = cem.handle_text(&text, now);
+                // The one status update is about an instruction this manager never sent.
                 assert!(
-                    inbound.accepted(),
+                    inbound
+                        .report
+                        .errors()
+                        .all(|v| v.rule == rules::UNKNOWN_INSTRUCTION),
                     "{name} was refused by a manager: {}",
                     inbound.report
                 );

@@ -1,19 +1,9 @@
 //! Structured logging, when the `tracing` feature is on and nothing at all when it is not.
 //!
-//! The drivers are the only place worth instrumenting: everything else is a pure function
-//! of its arguments, and a caller who wants to know what the validator decided already has
-//! the [`Report`](crate::validate::Report). What a driver knows and nobody else does is
-//! *what happened on the wire and when* — which is exactly what you need at three in the
-//! morning when a charger in somebody's garage will not pair.
-//!
-//! The macros below compile to nothing without the feature, so the call sites can be
-//! unconditional and there is no `#[cfg]` threaded through the drivers.
-//!
-//! Every call site is inside a driver (`io`, `connect::client`, `connect::server`), so a
-//! build without any driver feature — the `no_std` core, which is the build a constrained
-//! Resource Manager makes — contains no call sites at all. That is not dead code by
-//! mistake; it is the module doing its job, and the `allow`s below say so rather than
-//! letting `-D warnings` fail a build that is exactly right.
+//! Only the drivers (`io`, `connect::client`, `connect::server`) log: everything else is a
+//! pure function of its arguments. The macros compile to nothing without the feature, so
+//! the call sites need no `#[cfg]`. A build without a driver has no call sites, hence the
+//! `allow`s below.
 
 /// Something a fleet operator would want in a log.
 #[allow(

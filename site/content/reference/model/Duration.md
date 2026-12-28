@@ -1,7 +1,8 @@
 +++
 title = "Duration"
-description = "Duration in milliseconds."
+description = "Duration in milliseconds. Duration in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "Duration — S2 data model"
 generated = true
 +++
 

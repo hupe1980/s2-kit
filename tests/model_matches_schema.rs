@@ -1,14 +1,7 @@
-//! The model is proven against the standard's own JSON schemas, in both directions.
-//!
-//! This is the test the whole "hand-written, not generated" decision rests on
-//!. Three things are checked, each catching a different
-//! kind of drift:
+//! The model against the standard's own JSON schemas, in both directions.
 //!
 //! 1. **Completeness.** One instance of every message, with *every* optional field
 //!    populated, is serialised and its key set compared with the schema's property list.
-//!    A field this crate forgot entirely is invisible to a round-trip test — the struct
-//!    that does not mention it round-trips fixtures that do not mention it either — and
-//!    this is what catches it.
 //! 2. **Validity.** Every one of those instances is validated against the official
 //!    schema by a real JSON Schema validator.
 //! 3. **Stability.** Every instance decodes from its own encoding, unchanged.
@@ -130,7 +123,8 @@ fn every_field_the_schema_defines_exists_in_the_rust_type() {
 
     for message in every_message() {
         let kind = message.kind();
-        let encoded: Value = serde_json::from_str(&encode(&message)).expect("our own output");
+        let encoded: Value =
+            serde_json::from_str(&encode(&message).unwrap()).expect("our own output");
         let object = encoded.as_object().expect("a JSON object");
         let ours: BTreeSet<&str> = object
             .keys()
@@ -169,7 +163,8 @@ fn required_fields_are_required_and_optional_fields_are_optional() {
     for message in every_message() {
         let kind = message.kind();
         let spec = schema::message_spec(kind.as_str()).expect("a vendored schema");
-        let encoded: Value = serde_json::from_str(&encode(&message)).expect("our own output");
+        let encoded: Value =
+            serde_json::from_str(&encode(&message).unwrap()).expect("our own output");
         let object = encoded.as_object().expect("a JSON object");
 
         for property in spec.properties {
@@ -202,7 +197,7 @@ fn everything_we_encode_validates_against_the_official_schema() {
 
     for message in every_message() {
         let kind = message.kind();
-        let text = encode(&message);
+        let text = encode(&message).unwrap();
         let instance: Value = serde_json::from_str(&text).expect("our own output");
         let validator = validators
             .entry(kind.as_str())
@@ -222,11 +217,16 @@ fn everything_we_encode_validates_against_the_official_schema() {
 #[test]
 fn everything_the_schema_accepts_from_us_decodes_back_unchanged() {
     for message in every_message() {
-        let text = encode(&message);
+        let text = encode(&message).unwrap();
         let back =
             decode(&text).unwrap_or_else(|e| panic!("{} did not decode: {e}", message.kind()));
         assert_eq!(back, message, "{} did not round-trip", message.kind());
-        assert_eq!(encode(&back), text, "{} is not byte-stable", message.kind());
+        assert_eq!(
+            encode(&back).unwrap(),
+            text,
+            "{} is not byte-stable",
+            message.kind()
+        );
     }
 }
 
@@ -263,7 +263,7 @@ fn the_beta_profile_carries_the_field_that_moved() {
         present_demand_rate: Some(NumberRange::new(0.0, 6000.0)),
         provides_average_demand_rate_forecast: false,
     });
-    let text = encode(&message);
+    let text = encode(&message).unwrap();
     let options = s2_kit::DecodeOptions::default().profile(WireProfile::V0_0_2Beta);
     let decoded = s2_kit::decode_with(&text, &options).expect("valid in the beta profile");
     assert_eq!(decoded.message, message);

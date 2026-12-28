@@ -1,7 +1,9 @@
 +++
 title = "Getting started"
-description = "Install s2-kit, build a Resource Manager session, and run a complete S2 conversation between both roles with no network at all."
+description = "Install s2-kit, build an S2 Resource Manager session in Rust, and run a complete conversation between both roles without a network."
 weight = 10
+[extra]
+seo_title = "Getting started with S2 in Rust"
 +++
 
 ```console
@@ -18,7 +20,7 @@ $ cargo add s2-kit --no-default-features             # the core: four dependenci
 $ cargo add s2-kit --no-default-features --features connect   # plus S2 Connect's protocol
 ```
 
-## A Resource Manager in ten lines
+## Build a Resource Manager session
 
 A session begins with the resource describing itself: what it is, which control types it
 offers, and how long it needs between receiving an instruction and acting on it.
@@ -51,7 +53,7 @@ is up to you.
 | `Id::parse` | an identifier read at run time; returns a `Result` |
 | `Id::generate()` | a fresh UUID |
 
-## Four calls in, three out
+## Drive a session
 
 Every engine, in both roles, is driven the same way:
 
@@ -59,7 +61,7 @@ Every engine, in both roles, is driven the same way:
 session.handle_text(&text, now)       session.poll_transmit()
 session.handle_message(message, now)  session.poll_event()
 session.handle_timeout(now)           session.poll_timeout()
-session.transport_closed(now)
+session.transport_closed()
 ```
 
 `now` is always a parameter, so timeouts, validity windows and timers are ordinary unit
@@ -67,7 +69,7 @@ tests that finish in microseconds.
 
 `poll_timeout` returns when the session next needs waking, or `None` when it needs nothing.
 
-## A whole conversation, with no network
+## Run a conversation without a network
 
 The `testing` feature wires two real engines back to back through an in-memory pipe on a
 virtual clock:
@@ -79,9 +81,9 @@ use s2_kit::testing::Conversation;
 let mut c = Conversation::battery();
 c.open();
 
-// Every message that crossed, except the acknowledgements, earned exactly one.
-let sent = c.transcript().iter().filter(|e| e.kind != MessageKind::ReceptionStatus).count();
-let acks = c.transcript().iter().filter(|e| e.kind == MessageKind::ReceptionStatus).count();
+// Every message is acknowledged exactly once.
+let sent = c.transcript().iter().filter(|e| e.kind != Some(MessageKind::ReceptionStatus)).count();
+let acks = c.transcript().iter().filter(|e| e.kind == Some(MessageKind::ReceptionStatus)).count();
 assert_eq!(sent, acks);
 ```
 
@@ -93,7 +95,7 @@ $ cargo run --features testing --example battery_rm
 
 ## Reading values
 
-A converter rarely needs a session. The types answer the questions it asks:
+The types answer the questions a converter to another protocol asks, without a session:
 
 ```rust
 use s2_kit::prelude::*;
@@ -120,7 +122,7 @@ assert_eq!((phases.total(), phases.max_per_phase()), (5_000.0, 4_000.0));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Talking to a real peer
+## Connect to a real peer
 
 The `tokio` feature adds a driver that pumps any session over any text transport:
 
@@ -129,7 +131,7 @@ let socket = WebSocket::connect("wss://cem.local/s2", Some(token)).await?;
 let mut driver = Driver::new(socket);
 
 loop {
-    driver.step(&mut rm).await?;
+    driver.step(&mut rm).await;
     while let Some(event) = rm.poll_event() {
         match event {
             RmEvent::Ready { control_type } => { /* send a system description */ }
@@ -156,5 +158,5 @@ see [S2 Connect](@/docs/connect.md).
 ## Where next
 
 - [Validation](@/docs/validation.md) — what the rules check, and why some are warnings.
-- [Sessions](@/docs/sessions.md) — acknowledgements, instructions and fleets.
+- [Sessions](@/docs/sessions.md) — acknowledgements, instructions and reconnecting.
 - [S2 Connect](@/docs/connect.md) — discovery, pairing and session initiation.

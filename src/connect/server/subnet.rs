@@ -5,69 +5,62 @@
 //! way that it works with both IPv4 and IPv6. When a request does not originate from the
 //! same subnet the server **must** respond with status code 401."
 //!
-//! This matters because those operations have no other protection. `GET /v1/nodes` will
-//! tell anyone who asks the brand, model and role of every flexible device in a building,
-//! and `POST /v1/preparePairing` will make a device display its pairing code. Neither
-//! carries a bearer, a challenge or a signature; the subnet is the whole of the access
-//! control.
+//! It is the only protection those operations have: they carry no credentials.
 //!
-//! # What "same subnet" is taken to mean
-//!
-//! For each address this host holds, the prefix length that address was configured with
-//! defines a subnet; a peer is local if it falls inside any of them. Loopback is always
-//! accepted — a request from the machine itself is as local as it gets, and refusing it
-//! would make every integration test unrunnable for no gain.
-//!
-//! A peer arriving as an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`, which is what a
-//! dual-stack listener reports) is unmapped first. Skipping that step is the standard way
-//! this check ends up rejecting every IPv4 client on a dual-stack server.
+//! A peer is local when it falls into the prefix one of this host's addresses is configured
+//! with. One that arrives as an IPv4-mapped IPv6 address, as a dual-stack listener reports
+//! it, counts as IPv4.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::net::IpAddr;
+use core::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use axum::extract::{ConnectInfo, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+type Net = (IpAddr, u8);
+
+/// What the interfaces said, and when.
+type Detected = (Vec<Net>, Instant);
+
+/// How long interfaces that were read are taken to be current.
+const FRESH: Duration = Duration::from_secs(5);
+
 /// The subnets this host is on.
-///
-/// Enumerated once, at construction: interfaces do change, but re-reading them on every
-/// request turns a `GET` into a syscall storm, and a device whose address changes is going
-/// to be restarted or re-paired anyway.
 #[derive(Debug, Clone)]
 pub struct LocalSubnets {
-    nets: alloc::vec::Vec<(IpAddr, u8)>,
+    fixed: Vec<Net>,
+    /// Read again when old: a device gets its address after it starts, and gets another.
+    detected: Option<Arc<Mutex<Detected>>>,
 }
 
 impl LocalSubnets {
-    /// Read this host's interfaces.
+    /// Read this host's interfaces, now and as they change.
+    ///
+    /// Loopback is left out: behind a reverse proxy on the same machine every request
+    /// comes from there. See [`allowing_loopback`](Self::allowing_loopback).
     ///
     /// # Errors
     ///
-    /// When the interfaces cannot be enumerated at all. A host in that state cannot make
-    /// the check the specification requires, and the caller must decide whether to serve
-    /// the LAN-only routes without it — this crate will not decide that quietly.
-    ///
-    /// Loopback interfaces are left out: behind a local reverse proxy that terminates TLS,
-    /// *every* request arrives from `127.0.0.1`, and counting that as the same subnet would
-    /// serve the unauthenticated LAN routes to the internet. A host that really serves
-    /// clients on loopback says so with [`allowing_loopback`](Self::allowing_loopback).
+    /// When the interfaces cannot be read, and so the check cannot be made.
     pub fn detect() -> std::io::Result<Self> {
-        let nets = if_addrs::get_if_addrs()?
-            .into_iter()
-            .filter(|iface| !iface.is_loopback())
-            .map(|iface| match iface.addr {
-                if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
-                if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
-            })
-            .collect();
-        Ok(Self { nets })
+        let nets = (interfaces()?, Instant::now());
+        Ok(Self {
+            fixed: Vec::new(),
+            detected: Some(Arc::new(Mutex::new(nets))),
+        })
     }
 
     /// A fixed set of subnets, for a host that knows its own topology better than we do.
     #[must_use]
     pub fn from_prefixes(nets: impl IntoIterator<Item = (IpAddr, u8)>) -> Self {
         Self {
-            nets: nets.into_iter().collect(),
+            fixed: nets.into_iter().collect(),
+            detected: None,
         }
     }
 
@@ -75,9 +68,9 @@ impl LocalSubnets {
     /// processes. Not for a host behind a reverse proxy on the same machine.
     #[must_use]
     pub fn allowing_loopback(mut self) -> Self {
-        self.nets
+        self.fixed
             .push((IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 8));
-        self.nets
+        self.fixed
             .push((IpAddr::V6(core::net::Ipv6Addr::LOCALHOST), 128));
         self
     }
@@ -85,19 +78,33 @@ impl LocalSubnets {
     /// Whether a peer is on one of them.
     #[must_use]
     pub fn contains(&self, peer: IpAddr) -> bool {
-        let peer = unmap(peer);
-        self.nets
-            .iter()
-            .any(|(local, prefix)| same_prefix(unmap(*local), peer, *prefix))
+        let peer = peer.to_canonical();
+        let any = |nets: &[Net]| {
+            nets.iter()
+                .any(|(local, prefix)| same_prefix(local.to_canonical(), peer, *prefix))
+        };
+        any(&self.fixed)
+            || self.detected.as_ref().is_some_and(|detected| {
+                let mut detected = detected.lock().unwrap_or_else(PoisonError::into_inner);
+                if detected.1.elapsed() > FRESH
+                    && let Ok(nets) = interfaces()
+                {
+                    *detected = (nets, Instant::now());
+                }
+                any(&detected.0)
+            })
     }
 }
 
-/// `::ffff:a.b.c.d` is an IPv4 peer seen through a dual-stack socket.
-fn unmap(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        other @ IpAddr::V4(_) => other,
-    }
+fn interfaces() -> std::io::Result<Vec<Net>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter(|iface| !iface.is_loopback())
+        .map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+            if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+        })
+        .collect())
 }
 
 /// Whether two addresses of the same family share the first `prefix` bits.
@@ -128,29 +135,10 @@ fn matches_prefix(a: &[u8], b: &[u8], prefix: u8) -> bool {
     }
 }
 
-/// Refuse a request that did not come from this host's subnet.
+/// Middleware that answers `401` to a peer outside this host's subnets.
 ///
-/// Wrap the LAN-only routes in this, as `axum::middleware::from_fn_with_state`. The
-/// router does not do it for you because it cannot know whether the host is a LAN endpoint
-/// at all — a WAN endpoint "**cannot** implement these operations" and should return `404`
-/// instead.
-///
-/// Requires the server to have been started with
-/// `into_make_service_with_connect_info::<SocketAddr>()`, or there is no peer address to
-/// check and every request is refused.
-///
-/// ```no_run
-/// use s2_kit::connect::server::{LocalSubnets, same_subnet};
-///
-/// # fn build(lan_only: axum::Router) -> Result<axum::Router, Box<dyn std::error::Error>> {
-/// let subnets = LocalSubnets::detect()?;
-/// let guarded = lan_only.layer(axum::middleware::from_fn_with_state(
-///     subnets,
-///     same_subnet,
-/// ));
-/// # Ok(guarded)
-/// # }
-/// ```
+/// [`lan_router`](super::lan_router) applies it; it is public for routes of your own. A
+/// request without [`ConnectInfo`] is refused, because nothing says where it came from.
 pub async fn same_subnet(
     axum::extract::State(subnets): axum::extract::State<LocalSubnets>,
     request: Request,
@@ -160,9 +148,6 @@ pub async fn same_subnet(
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    // No peer address means the server was not started with connect info. Failing closed
-    // is the only safe reading: the alternative is serving the unauthenticated routes to
-    // the internet because of a missing builder call.
     match peer {
         Some(peer) if subnets.contains(peer) => next.run(request).await,
         _ => StatusCode::UNAUTHORIZED.into_response(),
@@ -249,11 +234,20 @@ mod tests {
     }
 
     #[test]
-    fn this_hosts_own_interfaces_can_be_read() {
-        let Ok(nets) = LocalSubnets::detect() else {
-            return; // A sandbox with no interfaces; nothing to assert.
+    fn interfaces_that_were_read_long_ago_are_read_again() {
+        let Some(long_ago) = Instant::now().checked_sub(2 * FRESH) else {
+            return;
         };
-        // The loopback interface is left out of what was detected.
-        assert!(!nets.contains(v4("127.0.0.1")));
+        let stale = |at| LocalSubnets {
+            fixed: Vec::new(),
+            detected: Some(Arc::new(Mutex::new((
+                alloc::vec![(v4("203.0.113.1"), 24)],
+                at,
+            )))),
+        };
+        assert!(stale(Instant::now()).contains(v4("203.0.113.9")));
+        assert!(!stale(long_ago).contains(v4("203.0.113.9")));
+        // Loopback is never among what is detected.
+        assert!(!stale(long_ago).contains(v4("127.0.0.1")));
     }
 }

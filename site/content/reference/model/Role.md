@@ -1,7 +1,8 @@
 +++
 title = "Role"
-description = "Describes that a resource can consume, produce or store a commodity."
+description = "Describes that a resource can consume, produce or store a commodity. Role in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "Role — S2 data model"
 generated = true
 +++
 

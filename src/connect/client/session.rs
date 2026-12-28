@@ -1,248 +1,212 @@
-//! Driving session initiation over HTTPS, and holding the connection open afterwards.
+//! Driving session initiation over HTTPS.
 
-use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::connect::proto::{
-    AccessToken, Backoff, CommunicationDetails, NodeId, SessionCredentials, SessionGrant,
-    SessionInitClient, TokenStore,
+    Backoff, ConnectError, EndpointDescription, NodeDescription, Peer, SessionCredentials,
+    SessionInitClient, SessionRefused,
 };
-use crate::connect::tls::TlsPolicy;
+use crate::connect::tls::{TlsClient, TlsPolicy};
 use crate::types::{ProtocolVersion, Timestamp};
 
-use super::http::{Error, Http};
+use super::http::{BoxError, Error, Http, parse};
 
-const INITIATE_SESSION: &str = "initiateSession";
-const CONFIRM_ACCESS_TOKEN: &str = "confirmAccessToken";
+const INITIATE: &str = "initiateSession";
+pub(super) const CONFIRM: &str = "confirmAccessToken";
 const UNPAIR: &str = "unpair";
 
-/// Turns a stored pairing into an authorised WebSocket, as often as needed.
+/// Turns a pairing into an authorised WebSocket, as often as needed.
 ///
-/// One `Session` is one pairing. It owns the token store, so the rotation the protocol
-/// requires happens whether or not the caller remembers it exists — but the caller must
-/// persist [`Session::tokens`] after every [`Session::initiate`], because a token that
-/// only ever lived in memory is a pairing that does not survive a restart.
+/// Every initiation replaces the access token, and the replacement has to be on disk before
+/// the server hears it was received. So [`initiate`](Self::initiate) takes the function
+/// that puts it there.
 ///
 /// ```no_run
 /// use s2_kit::connect::client::Session;
-/// use s2_kit::connect::proto::*;
-/// use s2_kit::connect::tls::TlsPolicy;
-/// use s2_kit::types::Timestamp;
+/// use s2_kit::connect::proto::Peer;
+/// use s2_kit::io::WebSocket;
 ///
-/// # async fn run(paired: s2_kit::connect::client::Paired) -> Result<(), Box<dyn std::error::Error>> {
-/// let mut session = Session::new(
-///     &paired.pairing.details.initiate_session_url,
-///     &paired.policy(),
-///     paired.pairing.local,
-///     paired.pairing.remote.id,
-///     TokenStore::new(paired.pairing.details.access_token.clone()),
-/// )?;
-///
-/// let credentials = session.initiate(Timestamp::now()).await?;
-/// // Persist the rotated tokens *now*, before connecting.
-/// let to_store = session.tokens();
-/// # let _ = (credentials, to_store);
-/// # Ok(())
+/// # async fn run(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+/// let peer: Peer = serde_json::from_slice(&std::fs::read(path)?)?;
+/// let mut session = Session::new(peer)?;
+/// loop {
+///     let credentials = session
+///         .initiate(|peer| std::fs::write(path, serde_json::to_vec(peer)?))
+///         .await;
+///     match credentials {
+///         Ok(credentials) => {
+///             let socket = WebSocket::connect_with_policy(
+///                 &credentials.websocket_url,
+///                 Some(credentials.websocket_token.as_str()),
+///                 &session.policy(),
+///             )
+///             .await?;
+///             // Drive an `RmSession` over it until it ends.
+///             # let _ = socket;
+///         }
+///         Err(e) if e.is_transient() => tokio::time::sleep(session.backoff()).await,
+///         Err(e) => return Err(e.into()),
+///     }
+/// }
 /// # }
 /// ```
+///
+/// (A file that must survive a power cut is written beside the old one, synced and
+/// renamed.)
 #[derive(Debug)]
 pub struct Session {
     http: Http,
     machine: SessionInitClient,
-    client_node_id: NodeId,
-    server_node_id: NodeId,
     backoff: Backoff,
-    attempt: u32,
+    failures: u32,
 }
 
 impl Session {
-    /// How long any single session-initiation request may take.
-    ///
-    /// Well inside the thirty seconds a communication token lives, so that a slow request
-    /// cannot hand back credentials that have already expired.
+    /// How long a single request may take: well inside the thirty seconds a communication
+    /// token lives.
     pub const REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
 
-    /// A session for one pairing.
-    ///
-    /// `policy` should be [`Paired::policy`](super::Paired::policy) — the pinned CA for a
-    /// LAN peer, the public PKI for a WAN one. Using [`TlsPolicy::LanPairingOnly`] here
-    /// would leave the channel unauthenticated, so it is refused.
-    pub fn new(
-        base_url: &str,
-        policy: &TlsPolicy,
-        client_node_id: NodeId,
-        server_node_id: NodeId,
-        tokens: TokenStore,
-    ) -> Result<Self, Error> {
-        if !policy.authenticates() {
-            return Err(Error::Url(
-                "a session must not run under the pairing-only TLS policy".to_string(),
-            ));
-        }
+    /// The client side of one pairing.
+    pub fn new(peer: Peer) -> Result<Self, Error> {
         Ok(Self {
-            http: Http::new(base_url, policy, Self::REQUEST_TIMEOUT)?,
-            machine: SessionInitClient::new(client_node_id, server_node_id, tokens),
-            client_node_id,
-            server_node_id,
+            http: Http::new(
+                &peer.initiate_session_url,
+                TlsClient::new(&peer.policy())?,
+                Self::REQUEST_TIMEOUT,
+            )?,
+            machine: SessionInitClient::new(peer),
             backoff: Backoff::default(),
-            attempt: 0,
+            failures: 0,
         })
     }
 
     /// Offer a different set of S2 JSON message versions, newest first.
     #[must_use]
     pub fn with_s2_message_versions(mut self, versions: Vec<ProtocolVersion>) -> Self {
-        let tokens = self.machine.tokens().clone();
-        self.machine = SessionInitClient::new(self.client_node_id, self.server_node_id, tokens)
-            .with_s2_message_versions(versions);
+        self.machine = self.machine.with_s2_message_versions(versions);
         self
     }
 
-    /// The tokens, to persist. Read this after every [`Self::initiate`].
+    /// Tell the server what this node is now, after a firmware update or a new name.
     #[must_use]
-    pub fn tokens(&self) -> &TokenStore {
-        self.machine.tokens()
+    pub fn with_description(
+        mut self,
+        node: NodeDescription,
+        endpoint: EndpointDescription,
+    ) -> Self {
+        self.machine = self.machine.with_description(node, endpoint);
+        self
     }
 
-    /// Run both requests and come back with somewhere to connect.
-    ///
-    /// A `401` on the first is not a failure: the store may hold a token the server has
-    /// already retired, so this works down the list the way `S2C §Recovery` prescribes,
-    /// and only gives up when every one has been refused.
-    ///
-    /// Every other failure leaves this session ready for the next attempt — after
-    /// [`backoff`](Self::backoff) — with whatever tokens survived, because
-    /// `S2C §Reconnection strategy` says the client "**must** try to reconnect". A
-    /// `NoLongerPaired` is the exception: the pairing is gone, the tokens are cleared, and
-    /// only a new pairing helps.
-    pub async fn initiate(&mut self, now: Timestamp) -> Result<SessionCredentials, Error> {
-        let result = self.attempt(now).await;
-        if let Err(e) = &result
-            && !matches!(
-                e,
-                Error::Protocol(crate::connect::proto::ConnectError::SessionRefused(refused))
-                    if refused.error_message == crate::connect::proto::SessionErrorMessage::NoLongerPaired
-            )
-        {
-            self.machine.restart();
-        }
-        result
+    /// The pairing, with the tokens in their present state.
+    #[must_use]
+    pub fn peer(&self) -> &Peer {
+        self.machine.peer()
     }
 
-    async fn attempt(&mut self, now: Timestamp) -> Result<SessionCredentials, Error> {
-        loop {
-            let (bearer, body) = self.machine.initiate()?;
-            let grant: SessionGrant = match self
+    /// The TLS policy for the WebSocket.
+    #[must_use]
+    pub fn policy(&self) -> TlsPolicy {
+        self.peer().policy()
+    }
+
+    /// Ask for a connection, trying every token held.
+    ///
+    /// `persist` must have written the record when it returns `Ok`. It is called before the
+    /// new token is confirmed, and again to drop the old one; if the first fails nothing
+    /// has changed, and that is [`Error::Store`].
+    ///
+    /// After an error, wait for [`backoff`](Self::backoff) and try again if
+    /// [`Error::is_transient`]. If [`Error::is_unpaired`], the server has forgotten this
+    /// node: remove the record.
+    pub async fn initiate<E: Into<BoxError>>(
+        &mut self,
+        mut persist: impl FnMut(&Peer) -> Result<(), E>,
+    ) -> Result<SessionCredentials, Error> {
+        let (mut bearer, mut request) = self.machine.initiate()?;
+        let grant = loop {
+            let answer = self
                 .http
-                .post(
-                    "initiateSession",
-                    INITIATE_SESSION,
-                    Some(bearer.as_str()),
-                    &body,
-                )
+                .post(INITIATE, Some(bearer.as_str()), Some(&request))
+                .await;
+            match answer.map_err(refusal) {
+                Ok(answer) => break parse(INITIATE, &answer)?,
+                Err(Error::Http { status, .. }) if status.is_unauthorized() => {
+                    crate::trace::event!(warn, "an access token was refused");
+                    (bearer, request) = self.machine.unauthorized()?;
+                }
+                Err(e) => {
+                    if e.is_unpaired() {
+                        self.machine.forget();
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let bearer = self.machine.accept(grant, |peer| {
+            persist(peer).map_err(|e| Error::Store(e.into()))
+        })?;
+        // Before asking, so that the token never lives longer here than at the server.
+        let issued = Timestamp::now();
+        let answer = self
+            .http
+            .post(CONFIRM, Some(bearer.as_str()), None::<&()>)
+            .await?;
+        let credentials = self.machine.connected(parse(CONFIRM, &answer)?, issued);
+        if persist(self.machine.peer()).is_err() {
+            // The list on disk still has the token in force, and is tidied next time.
+            crate::trace::event!(warn, "could not persist the retirement of an old token");
+        }
+        let credentials = credentials?;
+        self.failures = 0;
+        crate::trace::event!(info, url = %credentials.websocket_url, "session initiated");
+        Ok(credentials)
+    }
+
+    /// End the pairing, telling the server.
+    ///
+    /// The tokens are forgotten once the server has accepted one, or refused them all.
+    /// After any other error they are kept, so that this can be tried again; a client that
+    /// forgot them would leave the server believing in the pairing. On success, remove the
+    /// record and close the WebSocket.
+    pub async fn unpair(&mut self) -> Result<(), Error> {
+        let request = self.machine.unpair_request();
+        for token in self.machine.peer().tokens.iter() {
+            match self
+                .http
+                .post(UNPAIR, Some(token.as_str()), Some(&request))
                 .await
             {
-                Ok(grant) => grant,
-                Err(Error::Http { status, .. }) if status.is_unauthorized() => {
-                    // Refused: try the next token, or conclude the pairing is gone.
-                    crate::trace::event!(
-                        warn,
-                        remaining = self.machine.tokens().len(),
-                        "the access token was refused; trying the next"
-                    );
-                    self.machine.unauthorized()?;
-                    continue;
-                }
-                Err(Error::Http {
-                    status,
-                    detail: Some(detail),
-                    ..
-                }) if status.0 == 400 => {
-                    // A named refusal. `NoLongerPaired` means "Do not retry": forget.
-                    if let Ok(refused) =
-                        serde_json::from_str::<crate::connect::proto::SessionRefused>(&detail)
-                    {
-                        if refused.error_message
-                            == crate::connect::proto::SessionErrorMessage::NoLongerPaired
-                        {
-                            let _ = self.machine.unpaired();
-                        }
-                        return Err(Error::Protocol(
-                            crate::connect::proto::ConnectError::SessionRefused(refused),
-                        ));
-                    }
-                    return Err(Error::Http {
-                        operation: "initiateSession",
-                        status,
-                        detail: Some(detail),
-                    });
-                }
+                Ok(_) => break,
+                Err(Error::Http { status, .. }) if status.is_unauthorized() => {}
                 Err(e) => return Err(e),
-            };
-
-            self.machine.accept(grant, now)?;
-            // The store now holds the replacement. A caller that persists here survives a
-            // crash before the confirmation; one that does not, does not.
-            let confirm = self.machine.confirm()?;
-            // No request body: `S2C-OAS session-init/confirmAccessToken` defines none, and
-            // the bearer is the whole message.
-            let details: CommunicationDetails = self
-                .http
-                .post_bodyless(
-                    "confirmAccessToken",
-                    CONFIRM_ACCESS_TOKEN,
-                    Some(confirm.as_str()),
-                )
-                .await?;
-            let credentials = self.machine.connected(details, now)?;
-            crate::trace::event!(
-                info,
-                url = %credentials.websocket_url,
-                profile = ?credentials.profile,
-                expires = %credentials.expires(),
-                "session initiated"
-            );
-            self.attempt = 0;
-            return Ok(credentials);
+            }
         }
+        self.machine.forget();
+        Ok(())
     }
 
-    /// Forget the pairing, telling the server so.
+    /// How long to wait after a failure, longer each time until a session is initiated.
     ///
-    /// The local store is cleared whether or not the server answers: a client that keeps
-    /// a token for a pairing it has renounced is a client that will keep trying to use it.
-    pub async fn unpair(&mut self) -> Result<(), Error> {
-        let token = self.machine.tokens().current().cloned();
-        let body = self.machine.unpaired();
-        let Some(token) = token else {
-            return Ok(());
-        };
-        self.http
-            .post_empty("unpair", UNPAIR, Some(token.as_str()), Some(&body))
-            .await
-    }
-
-    /// How long to wait before the next attempt, after one has failed.
-    ///
-    /// `S2C §Reconnection strategy`: `delay_n = random(0, min(600 s, 2 s × 2^n))`. The
-    /// randomness is drawn here because a fleet of devices that all reconnect on the same
-    /// schedule is a thundering herd; `Backoff::delay_with` takes it as a parameter for a
-    /// test that wants it pinned.
+    /// `S2C §Reconnection strategy`: `delay_n = random(0, min(600 s, 2 s × 2^n))`.
     pub fn backoff(&mut self) -> core::time::Duration {
-        let delay = self.backoff.delay_with(self.attempt);
-        self.attempt = self.attempt.saturating_add(1);
-        core::time::Duration::from(delay)
+        let delay = self.backoff.delay_with(self.failures);
+        self.failures = self.failures.saturating_add(1);
+        delay.into()
     }
+}
 
-    /// Give up on the current run of failures, so the next one starts from two seconds
-    /// again.
-    pub fn reset_backoff(&mut self) {
-        self.attempt = 0;
+/// A `400` that names its reason.
+fn refusal(error: Error) -> Error {
+    if let Error::Http {
+        status,
+        detail: Some(detail),
+        ..
+    } = &error
+        && status.0 == 400
+        && let Ok(refused) = serde_json::from_str::<SessionRefused>(detail)
+    {
+        return ConnectError::SessionRefused(refused).into();
     }
-
-    /// A token that has been refused, so the next attempt does not start from the top.
-    #[must_use]
-    pub fn access_token(&self) -> Option<&AccessToken> {
-        self.machine.tokens().current()
-    }
+    error
 }

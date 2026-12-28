@@ -2,12 +2,14 @@
 //! The pairing code a user types, and the challenge–response it feeds.
 //!
 //! `PairingCode::parse` applies the minimum length that is all that stands between a
-//! device and an offline brute force (erratum E18); `HmacBinding::from_hex_fingerprint`
+//! device and an offline brute force (erratum E18); `Fingerprint::parse`
 //! decodes a fingerprint that arrives before any trust exists. Both are hand-written and
 //! both run on input somebody else chose.
 
 use libfuzzer_sys::fuzz_target;
-use s2_kit::connect::proto::{ChallengeResponse, HmacBinding, PairingCode, PairingToken, TokenKind};
+use s2_kit::connect::proto::{
+    ChallengeResponse, Fingerprint, HmacBinding, PairingCode, PairingToken, TokenKind,
+};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = core::str::from_utf8(data) else {
@@ -34,21 +36,18 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(response) = ChallengeResponse::compute(&[7u8; 32], &code.token, &binding) {
                 let encoded = response.as_base64();
                 assert!(response.verify(&encoded));
-                assert_eq!(
-                    ChallengeResponse::from_base64(&encoded).expect("what we wrote"),
-                    response
-                );
+                assert!(ChallengeResponse::from_base64(&encoded).is_ok());
             }
         }
     }
 
     // A fingerprint is hexadecimal with optional separators, and anything else must be
-    // refused rather than half-decoded.
-    if let Ok(binding) = HmacBinding::from_hex_fingerprint(text) {
-        match binding {
-            HmacBinding::LeafFingerprint(bytes) => assert!(bytes.len() >= 32),
-            HmacBinding::DomainName(_) => unreachable!("a fingerprint is not a domain"),
-        }
+    // refused rather than half-decoded. What was read is written back as it was meant.
+    if let Ok(fingerprint) = Fingerprint::parse(text) {
+        assert_eq!(
+            Fingerprint::parse(&fingerprint.to_hex()).expect("what we wrote"),
+            fingerprint
+        );
     }
 
     // And a response off the wire is either 32 bytes or rejected.

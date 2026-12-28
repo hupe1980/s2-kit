@@ -1,9 +1,8 @@
 //! Pairing as a state machine that refuses to advance when a rule is broken.
 //!
-//! The exchange is a **two-way** challenge–response, and the two directions are not
-//! symmetrical in time: the client challenges first and the server answers in the same
-//! round trip, then the server's challenge is answered one request later. Getting that
-//! order wrong produces something that looks like authentication and proves nothing.
+//! The exchange is a **two-way** challenge–response: the client challenges first and the
+//! server answers in the same round trip; the server's challenge is answered one request
+//! later.
 //!
 //! ```text
 //!   HTTPS client                                      HTTPS server
@@ -38,18 +37,18 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::types::{Duration, ProtocolVersion, Timestamp};
+use crate::types::{Duration, ProtocolVersion, Timestamp, WireProfile};
 
 use super::{
     AccessToken, ChallengeResponse, CommunicationProtocol, ConnectError, Deployment,
-    EndpointDescription, HmacBinding, HmacHashingAlgorithm, NodeDescription, NodeId, NodeIdAlias,
-    PairingToken, Role,
+    EndpointDescription, Fingerprint, HmacBinding, HmacHashingAlgorithm, NodeDescription, NodeId,
+    NodeIdAlias, PairingToken, Role,
 };
 
-/// How long a whole pairing attempt may take.
+/// How long a pairing attempt may take, counted from its `pairingAttemptId`.
 ///
-/// `S2C §Pairing`: "the pairing attempt must be finished within 15 seconds". Each side
-/// keeps its own budget, because each side can only see its own clock.
+/// `S2C §Interruption of the process`: "this `pairingAttemptId` cannot be used after 15
+/// seconds since it was issued".
 pub const PAIRING_BUDGET: Duration = Duration::from_secs(15);
 
 /// The delay the server must insert before answering `requestPairing`.
@@ -84,16 +83,11 @@ impl PairingAttemptId {
         Self(value.into())
     }
 
-    /// Generate one from the recommended 24 bytes of entropy.
-    pub fn from_entropy(bytes: &[u8]) -> Result<Self, ConnectError> {
-        // 24 bytes Base64-encode to exactly the 32 characters the minimum requires.
-        if bytes.len() < 24 {
-            return Err(ConnectError::WeakSecret {
-                got: bytes.len(),
-                need: 24,
-            });
-        }
-        Ok(Self(super::base64_encode(bytes)))
+    /// Generate one from the recommended 24 bytes of entropy, which are the 32 characters
+    /// the minimum requires.
+    #[must_use]
+    pub fn from_entropy(bytes: &[u8; 24]) -> Self {
+        Self(super::base64_encode(bytes))
     }
 
     /// The string, which is what travels in `Authorization: Bearer …`.
@@ -134,11 +128,13 @@ pub struct PairingRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id_alias: Option<NodeIdAlias>,
     /// How the client can carry S2 messages afterwards.
+    #[serde(deserialize_with = "super::known_values")]
     pub supported_communication_protocols: Vec<CommunicationProtocol>,
     /// **S2 JSON** message versions — the same versions the `Handshake` negotiates,
     /// spelled the way `S2C` spells them (E25).
     pub supported_s2_message_versions: Vec<ProtocolVersion>,
     /// The hash functions the client accepts; SHA-256 "**must** be present".
+    #[serde(deserialize_with = "super::known_values")]
     pub supported_hmac_hashing_algorithms: Vec<HmacHashingAlgorithm>,
     /// `C_c`: a nonce of at least 32 bytes, Base64.
     pub client_hmac_challenge: String,
@@ -241,32 +237,25 @@ impl ConnectionDetails {
         }
     }
 
-    /// Add the SHA-256 fingerprint of the CA, written the way `S2C` encodes it: plain
-    /// lowercase hexadecimal.
-    ///
-    /// Mandatory in 6B ("when the pairing client will become the communication server"),
-    /// harmless in 7A.
+    /// Add the SHA-256 fingerprint of the CA. Mandatory in 6B, "when the pairing client
+    /// will become the communication server"; harmless in 8A.
     #[must_use]
-    pub fn with_ca_fingerprint(mut self, sha256: &[u8; 32]) -> Self {
-        use core::fmt::Write as _;
-        let mut hex = String::with_capacity(64);
-        for b in sha256 {
-            let _ = write!(hex, "{b:02x}");
-        }
+    pub fn with_ca_fingerprint(mut self, ca: Fingerprint) -> Self {
         self.certificate_fingerprint
-            .insert(String::from(Self::SHA256), hex);
+            .insert(String::from(Self::SHA256), ca.to_hex());
         self
     }
 
-    /// The SHA-256 fingerprint of the CA, if one was given and it is 32 bytes of hex —
-    /// either case, with or without colons.
+    /// The SHA-256 fingerprint of the CA, if one was given and it is readable.
     #[must_use]
-    pub fn ca_fingerprint(&self) -> Option<[u8; 32]> {
-        let hex = self.certificate_fingerprint.get(Self::SHA256)?;
-        match super::HmacBinding::from_hex_fingerprint(hex).ok()? {
-            super::HmacBinding::LeafFingerprint(bytes) => bytes.try_into().ok(),
-            super::HmacBinding::DomainName(_) => None,
-        }
+    pub fn ca_fingerprint(&self) -> Option<Fingerprint> {
+        Fingerprint::parse(self.certificate_fingerprint.get(Self::SHA256)?).ok()
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.access_token.verify(&other.access_token)
+            && self.initiate_session_url == other.initiate_session_url
+            && self.certificate_fingerprint == other.certificate_fingerprint
     }
 }
 
@@ -295,6 +284,31 @@ pub struct FinalizePairing {
     pub success: bool,
 }
 
+/// What a node that will be the communication server offers its peers.
+///
+/// The access token is not in it: `S2C §8A`, "The server **must** generate an access token
+/// for the HTTPS client", so one is minted for every pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunicationServer {
+    /// The base URL of the session-initiation API, **without** a version: `S2C §8A`,
+    /// `initiateSessionUrl` "does not include the version number".
+    pub initiate_session_url: String,
+    /// Where the S2 WebSocket is served; `wss://`, always.
+    pub websocket_url: String,
+    /// The **CA** that issued this server's certificate, which peers pin.
+    pub ca: Fingerprint,
+}
+
+impl CommunicationServer {
+    fn details(&self, token_entropy: &[u8; 32]) -> ConnectionDetails {
+        ConnectionDetails::new(
+            self.initiate_session_url.clone(),
+            AccessToken::from_entropy(token_entropy),
+        )
+        .with_ca_fingerprint(self.ca)
+    }
+}
+
 /// A completed pairing, ready to be stored.
 #[derive(Debug, Clone)]
 pub struct Pairing {
@@ -308,9 +322,61 @@ pub struct Pairing {
     pub details: ConnectionDetails,
     /// Which side will be the communication server.
     pub communication_server: Role,
-    /// The S2 JSON message versions both sides offered, newest first — what a later
-    /// `Handshake` or `initiateSession` negotiates from.
+    /// The CA to pin when connecting to the remote node. `None` when this node is the
+    /// communication server, and for a WAN peer, which the public PKI vouches for.
+    pub pin: Option<Fingerprint>,
+    /// The S2 JSON message versions both sides offered, newest first.
     pub s2_message_versions: Vec<ProtocolVersion>,
+}
+
+impl Pairing {
+    /// What to persist when **this** node is the communication client, which dials the
+    /// peer: everything [`SessionInitClient`](super::SessionInitClient) needs.
+    #[must_use]
+    pub fn peer(&self) -> Option<super::Peer> {
+        (!self.is_communication_server()).then(|| super::Peer {
+            local: self.local,
+            remote: self.remote.id,
+            initiate_session_url: self.details.initiate_session_url.clone(),
+            pin: self.pin,
+            tokens: super::ClientTokens::new(self.details.access_token.clone()),
+        })
+    }
+
+    /// Whether **this** node is the communication server, which the peer dials.
+    #[must_use]
+    pub fn is_communication_server(&self) -> bool {
+        self.communication_server != self.remote.role
+    }
+}
+
+/// Both message versions this crate speaks, newest first.
+pub(super) fn default_versions() -> Vec<ProtocolVersion> {
+    alloc::vec![
+        WireProfile::V1_0_0.connect_version(),
+        WireProfile::V0_0_2Beta.connect_version(),
+    ]
+}
+
+/// Which of the two is the communication server, LAN being the default deployment.
+fn communication_server(
+    local: Role,
+    local_deployment: Option<Deployment>,
+    remote_deployment: Option<Deployment>,
+) -> Role {
+    let local_deployment = local_deployment.unwrap_or(Deployment::Lan);
+    let remote_deployment = remote_deployment.unwrap_or(Deployment::Lan);
+    match local {
+        Role::Cem => Deployment::communication_server(local_deployment, remote_deployment),
+        Role::Rm => Deployment::communication_server(remote_deployment, local_deployment),
+    }
+}
+
+fn expired() -> ConnectError {
+    ConnectError::Expired {
+        what: "pairing",
+        limit: PAIRING_BUDGET,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,25 +416,23 @@ impl PairingStep {
 /// Which of steps 6A and 6B the client must take next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStep {
-    /// 6A — the pairing server will be the communication server, so ask it for details.
+    /// 6A: the pairing server will be the communication server, so ask it for details.
     RequestConnectionDetails,
-    /// 6B — the pairing *client* will be the communication server, so send details.
+    /// 6B: the pairing *client* will be the communication server, so send details.
     PostConnectionDetails,
 }
 
-/// The pairing client: the side that types in the code and makes the HTTPS requests.
+/// The pairing client: the side that has the code and makes the HTTPS requests.
 ///
 /// ```
 /// # use s2_kit::connect::proto::*;
-/// # use s2_kit::types::Timestamp;
 /// # fn me() -> NodeDescription { NodeDescription {
 /// #   id: NodeId::parse("cem-1").unwrap(), brand: "Acme".into(), logo_url: None,
 /// #   kind: "CEM".into(), model_name: "Hub".into(), user_defined_name: None,
 /// #   role: Role::Cem } }
 /// let code = PairingCode::parse("evse7-A1b2C3", TokenKind::Static)?;
-/// let now = Timestamp::from_unix(1_700_000_000, 0);
 ///
-/// let mut client = PairingClient::start(me(), EndpointDescription::default(), code, now);
+/// let mut client = PairingClient::new(me(), EndpointDescription::default(), code);
 /// let body = client.request_pairing(&[0xA5; 32])?;
 /// assert_eq!(client.step(), PairingStep::AwaitingAcceptance);
 /// // The alias from the code names the node; `nodeId` stays unset, as the spec requires.
@@ -381,59 +445,60 @@ pub struct PairingClient {
     local: NodeDescription,
     local_endpoint: EndpointDescription,
     code: super::PairingCode,
-    /// Known only once the server has presented a certificate, which is why it arrives
-    /// with [`PairingClient::accept`] rather than at the start.
-    binding: Option<HmacBinding>,
-    started: Timestamp,
-    step: PairingStep,
-    /// `C_c`, kept so the server's `R_c` can be checked against it in step 4.
-    challenge: Option<Vec<u8>>,
+    target: Option<NodeId>,
     s2_message_versions: Vec<ProtocolVersion>,
-    protocols: Vec<CommunicationProtocol>,
     force: bool,
-    accepted: Option<PairingAccepted>,
-    /// The server's handle on the attempt, remembered **before** anything about the
-    /// server's answer is judged.
-    ///
-    /// It is not ours: it names a slot the server is holding open for us, and the server's
-    /// rate limit is one attempt per node per second, so an attempt left in flight refuses
-    /// every retry with `503` for the whole fifteen-second budget. A client that decides
-    /// the server failed its challenge still has to give the slot back, and cannot if it
-    /// only kept the id on the success path.
+    step: PairingStep,
+    /// `C_c`, which the server's `R_c` is checked against in step 4.
+    challenge: Option<[u8; 32]>,
+    accepted: Option<Accepted>,
+    /// Kept even when the server's answer is refused: the attempt holds the node's slot on
+    /// the server until `finalizePairing { success: false }` names it.
     attempt_id: Option<PairingAttemptId>,
-    details: Option<ConnectionDetails>,
-    communication_server: Option<Role>,
+    details: Option<(ConnectionDetails, Option<Fingerprint>)>,
+}
+
+/// The verified half of [`PairingAccepted`].
+#[derive(Debug)]
+struct Accepted {
+    remote: NodeDescription,
+    remote_endpoint: EndpointDescription,
+    server_challenge_response: String,
+    communication_server: Role,
+    at: Timestamp,
 }
 
 impl PairingClient {
-    /// Begin an attempt. The fifteen-second clock starts here.
+    /// Begin an attempt.
     #[must_use]
-    pub fn start(
+    pub fn new(
         local: NodeDescription,
         local_endpoint: EndpointDescription,
         code: super::PairingCode,
-        now: Timestamp,
     ) -> Self {
         Self {
             local,
             local_endpoint,
             code,
-            binding: None,
-            started: now,
+            target: None,
+            s2_message_versions: default_versions(),
+            force: false,
             step: PairingStep::Start,
             challenge: None,
-            // Both, newest first — the deployed ecosystem still negotiates the beta.
-            s2_message_versions: alloc::vec![
-                crate::types::WireProfile::V1_0_0.connect_version(),
-                crate::types::WireProfile::V0_0_2Beta.connect_version(),
-            ],
-            protocols: alloc::vec![CommunicationProtocol::WebSocket],
-            force: false,
             accepted: None,
             attempt_id: None,
             details: None,
-            communication_server: None,
         }
+    }
+
+    /// Name the server's node by its identifier instead of the code's alias.
+    ///
+    /// `S2C-OAS pairing/requestPairing`: "When the client knows the NodeId of the node
+    /// represented by the server it must provide a value for nodeId (and not nodeIdAlias)."
+    #[must_use]
+    pub fn to_node(mut self, node: NodeId) -> Self {
+        self.target = Some(node);
+        self
     }
 
     /// Offer a different set of S2 JSON message versions, newest first.
@@ -443,11 +508,8 @@ impl PairingClient {
         self
     }
 
-    /// Pair even with no S2 message version in common.
-    ///
-    /// The two nodes will not be able to talk until one of them is updated, which is
-    /// exactly what the flag is for: `S2C-OAS pairing` calls it out as something "could
-    /// later be solved through a software update".
+    /// Pair even with no S2 message version in common. The nodes cannot talk until one of
+    /// them is updated.
     #[must_use]
     pub fn forcing(mut self) -> Self {
         self.force = true;
@@ -460,7 +522,7 @@ impl PairingClient {
         self.step
     }
 
-    /// The bearer for steps 6 through 8, once the server has issued one.
+    /// The bearer for steps 6 through 9, once the server has issued one.
     #[must_use]
     pub fn attempt_id(&self) -> Option<&PairingAttemptId> {
         self.attempt_id.as_ref()
@@ -468,28 +530,22 @@ impl PairingClient {
 
     /// Step 1: build `requestPairing` from 32 bytes of cryptographically secure
     /// randomness.
-    ///
-    /// The randomness is a parameter because this layer has no business drawing it: a
-    /// test needs it pinned, and a driver knows where the system's entropy lives.
-    pub fn request_pairing(&mut self, challenge: &[u8]) -> Result<PairingRequest, ConnectError> {
+    pub fn request_pairing(
+        &mut self,
+        challenge: &[u8; 32],
+    ) -> Result<PairingRequest, ConnectError> {
         self.expect(PairingStep::Start)?;
-        if challenge.len() < 32 {
-            self.step = PairingStep::Failed;
-            return Err(ConnectError::WeakSecret {
-                got: challenge.len(),
-                need: 32,
-            });
-        }
-        self.challenge = Some(challenge.to_vec());
+        self.challenge = Some(*challenge);
         self.step = PairingStep::AwaitingAcceptance;
         Ok(PairingRequest {
             client_node_description: self.local.clone(),
             client_endpoint_description: self.local_endpoint.clone(),
-            // "may never be used at the same time" — the alias wins, because it is what
-            // the user typed.
-            node_id: None,
-            node_id_alias: self.code.alias.clone(),
-            supported_communication_protocols: self.protocols.clone(),
+            node_id: self.target,
+            node_id_alias: match self.target {
+                Some(_) => None,
+                None => self.code.alias.clone(),
+            },
+            supported_communication_protocols: alloc::vec![CommunicationProtocol::WebSocket],
             supported_s2_message_versions: self.s2_message_versions.clone(),
             supported_hmac_hashing_algorithms: alloc::vec![HmacHashingAlgorithm::Sha256],
             client_hmac_challenge: super::base64_encode(challenge),
@@ -499,71 +555,53 @@ impl PairingClient {
 
     /// Step 4: check `clientHmacChallengeResponse`, and decide which of 6A and 6B follows.
     ///
-    /// This is the moment the client learns it is talking to something that holds the same
-    /// pairing token *and* is the TLS identity the token was meant for. A man in the
-    /// middle who terminates TLS with his own certificate computes a different `R_c` and
-    /// is refused here.
+    /// A man in the middle who terminates TLS with his own certificate computes a
+    /// different `R_c` and is refused here.
     ///
-    /// `S2C §4`: "in case of a local server, the TLS certificate fingerprint is part of
-    /// the challenge. So if the challenge succeeds, the certificate fingerprint is
-    /// correct, and the certificate can be trusted. The client **must** pin the
-    /// self-signed CA (root) certificate."
-    ///
-    /// `server_deployment` is how the server was reached — [`Deployment::Lan`] for a
-    /// `.local` endpoint, [`Deployment::Wan`] for one verified against the public PKI —
-    /// and is used only when the server's endpoint description omits its own. This
-    /// node's deployment is the one its own [`EndpointDescription`] states, LAN when it
-    /// states none.
+    /// `server_deployment` is how the server was reached, and is used only when its
+    /// endpoint description does not state one. The fifteen seconds start here: `S2C
+    /// §Interruption of the process`, "since it received the `pairingAttemptId`".
     pub fn accept(
         &mut self,
         accepted: PairingAccepted,
-        binding: HmacBinding,
+        binding: &HmacBinding,
         server_deployment: Deployment,
         now: Timestamp,
     ) -> Result<NextStep, ConnectError> {
         self.expect(PairingStep::AwaitingAcceptance)?;
-        // Before anything can refuse: whatever the verdict below, the server is holding an
-        // attempt for us and this is the only way to hand it back.
+        // Failed until every check has passed.
+        self.step = PairingStep::Failed;
         self.attempt_id = Some(accepted.pairing_attempt_id.clone());
-        self.within_budget(now)?;
-        self.binding = Some(binding);
 
-        if !self
-            .local
-            .role
-            .can_pair_with(accepted.server_node_description.role)
-        {
-            self.step = PairingStep::Failed;
+        let remote = accepted.server_node_description;
+        if !self.local.role.can_pair_with(remote.role) {
             return Err(ConnectError::SameRole(self.local.role));
         }
-
-        let challenge = self.challenge.as_ref().ok_or(ConnectError::OutOfOrder {
-            got: "the server's acceptance",
-            expected: "the start of pairing",
-        })?;
-        let binding = self.binding.as_ref().ok_or(ConnectError::ChallengeFailed)?;
-        let expected = ChallengeResponse::compute(challenge, &self.code.token, binding)?;
-        if !expected.verify(&accepted.client_hmac_challenge_response) {
-            self.step = PairingStep::Failed;
+        let challenge = self.challenge.ok_or(ConnectError::ChallengeFailed)?;
+        if !ChallengeResponse::compute(&challenge, &self.code.token, binding)?
+            .verify(&accepted.client_hmac_challenge_response)
+        {
             return Err(ConnectError::ChallengeFailed);
         }
+        let server_challenge = super::base64_decode(&accepted.server_hmac_challenge)
+            .ok_or(ConnectError::ChallengeFailed)?;
+        let response = ChallengeResponse::compute(&server_challenge, &self.code.token, binding)?;
 
-        // Which side is the communication server is decided by the two deployments and
-        // the two roles, never by preference.
-        let server_deployment = accepted
-            .server_endpoint_description
-            .deployment
-            .unwrap_or(server_deployment);
-        let local_deployment = self.local_endpoint.deployment.unwrap_or(Deployment::Lan);
-        let (cem, rm) = if self.local.role == Role::Cem {
-            (local_deployment, server_deployment)
-        } else {
-            (server_deployment, local_deployment)
-        };
-        let communication_server = Deployment::communication_server(cem, rm);
-        self.communication_server = Some(communication_server);
-
-        self.accepted = Some(accepted);
+        let communication_server = communication_server(
+            self.local.role,
+            self.local_endpoint.deployment,
+            accepted
+                .server_endpoint_description
+                .deployment
+                .or(Some(server_deployment)),
+        );
+        self.accepted = Some(Accepted {
+            remote,
+            remote_endpoint: accepted.server_endpoint_description,
+            server_challenge_response: response.as_base64(),
+            communication_server,
+            at: now,
+        });
         self.step = PairingStep::Authenticated;
         Ok(if communication_server == self.local.role {
             NextStep::PostConnectionDetails
@@ -572,117 +610,97 @@ impl PairingClient {
         })
     }
 
-    /// Step 5: `R_s`, the answer to the server's challenge, Base64.
-    ///
-    /// Goes in the body of whichever of 6A and 6B [`Self::accept`] selected.
-    pub fn server_challenge_response(&self) -> Result<String, ConnectError> {
-        let accepted = self.accepted.as_ref().ok_or(ConnectError::OutOfOrder {
-            got: "a challenge response",
-            expected: "the server's acceptance",
-        })?;
-        let binding = self.binding.as_ref().ok_or(ConnectError::OutOfOrder {
-            got: "a challenge response",
-            expected: "the server's acceptance",
-        })?;
-        let challenge = super::base64_decode(&accepted.server_hmac_challenge)
-            .ok_or(ConnectError::ChallengeFailed)?;
-        Ok(ChallengeResponse::compute(&challenge, &self.code.token, binding)?.as_base64())
-    }
-
     /// Step 6A: the body to send when the pairing server is the communication server.
-    pub fn request_connection_details(&self) -> Result<ConnectionDetailsRequest, ConnectError> {
+    pub fn request_connection_details(&mut self) -> Result<ConnectionDetailsRequest, ConnectError> {
+        self.expect(PairingStep::Authenticated)?;
         Ok(ConnectionDetailsRequest {
-            server_hmac_challenge_response: self.server_challenge_response()?,
+            server_hmac_challenge_response: self.accepted()?.server_challenge_response.clone(),
         })
     }
 
-    /// Step 6B: the body to send when *this* node is the communication server.
-    pub fn post_connection_details(
-        &mut self,
-        details: ConnectionDetails,
-        now: Timestamp,
-    ) -> Result<ConnectionDetailsPost, ConnectError> {
-        // "The key `SHA256` must always be provided": without it the pairing server, which
-        // is about to become our communication client, has nothing to pin.
-        if details.ca_fingerprint().is_none() {
-            return Err(ConnectError::OutOfOrder {
-                got: "connection details without a SHA256 CA fingerprint",
-                expected: "certificateFingerprint.SHA256",
-            });
-        }
-        let response = self.server_challenge_response()?;
-        self.connection_details(details.clone(), now)?;
-        Ok(ConnectionDetailsPost {
-            server_hmac_challenge_response: response,
-            connection_details: details,
-        })
-    }
-
-    /// Record the connection details, however they arrived.
+    /// Step 8A: record the details the server answered with.
+    ///
+    /// `ca` is the topmost certificate of the chain the server presented, for a server in a
+    /// LAN: `S2C §4`, "The client **must** pin the self-signed CA (root) certificate". It is
+    /// `None` for a server the public PKI vouched for.
     pub fn connection_details(
         &mut self,
         details: ConnectionDetails,
+        ca: Option<Fingerprint>,
         now: Timestamp,
     ) -> Result<(), ConnectError> {
         self.expect(PairingStep::Authenticated)?;
         self.within_budget(now)?;
-        self.details = Some(details);
+        self.details = Some((details, ca));
         self.step = PairingStep::DetailsExchanged;
         Ok(())
     }
 
-    /// Step 8: the body of `finalizePairing`, and the pairing to store.
+    /// Step 6B: the body to send when *this* node is the communication server, with a
+    /// first access token made from `token_entropy`.
+    pub fn post_connection_details(
+        &mut self,
+        communication: &CommunicationServer,
+        token_entropy: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<ConnectionDetailsPost, ConnectError> {
+        let details = communication.details(token_entropy);
+        self.connection_details(details.clone(), None, now)?;
+        Ok(ConnectionDetailsPost {
+            server_hmac_challenge_response: self.accepted()?.server_challenge_response.clone(),
+            connection_details: details,
+        })
+    }
+
+    /// Step 9: the body of `finalizePairing`, and the pairing to store once it is answered.
     pub fn finalize(&mut self, now: Timestamp) -> Result<(FinalizePairing, Pairing), ConnectError> {
         self.expect(PairingStep::DetailsExchanged)?;
         self.within_budget(now)?;
-        let accepted = self.accepted.take().ok_or(ConnectError::OutOfOrder {
-            got: "finalization",
-            expected: "the server's acceptance",
-        })?;
-        let details = self.details.take().ok_or(ConnectError::OutOfOrder {
-            got: "finalization",
-            expected: "connection details",
-        })?;
+        let (Some(accepted), Some((details, pin))) = (self.accepted.take(), self.details.take())
+        else {
+            return Err(self.out_of_order(PairingStep::DetailsExchanged));
+        };
         self.step = PairingStep::Paired;
         Ok((
             FinalizePairing { success: true },
             Pairing {
                 local: self.local.id,
-                remote: accepted.server_node_description,
-                remote_endpoint: accepted.server_endpoint_description,
+                remote: accepted.remote,
+                remote_endpoint: accepted.remote_endpoint,
                 details,
-                communication_server: self.communication_server.unwrap_or(Role::Cem),
+                communication_server: accepted.communication_server,
+                pin,
                 s2_message_versions: self.s2_message_versions.clone(),
             },
         ))
     }
 
-    /// Give up, telling the server so. `S2C §8`: the client may finalize with
-    /// `success: false` "to let the server know it was not satisfied".
-    pub fn abandon(&mut self) -> FinalizePairing {
-        self.step = PairingStep::Failed;
-        FinalizePairing { success: false }
+    fn accepted(&self) -> Result<&Accepted, ConnectError> {
+        self.accepted
+            .as_ref()
+            .ok_or_else(|| self.out_of_order(PairingStep::Authenticated))
+    }
+
+    fn out_of_order(&self, expected: PairingStep) -> ConnectError {
+        ConnectError::OutOfOrder {
+            got: self.step.name(),
+            expected: expected.name(),
+        }
     }
 
     fn expect(&mut self, step: PairingStep) -> Result<(), ConnectError> {
         if self.step == step {
             return Ok(());
         }
-        let got = self.step.name();
+        let error = self.out_of_order(step);
         self.step = PairingStep::Failed;
-        Err(ConnectError::OutOfOrder {
-            got,
-            expected: step.name(),
-        })
+        Err(error)
     }
 
     fn within_budget(&mut self, now: Timestamp) -> Result<(), ConnectError> {
-        if now.saturating_duration_since(self.started) > PAIRING_BUDGET {
+        if now.saturating_duration_since(self.accepted()?.at) > PAIRING_BUDGET {
             self.step = PairingStep::Failed;
-            return Err(ConnectError::Expired {
-                what: "pairing",
-                limit: PAIRING_BUDGET,
-            });
+            return Err(expired());
         }
         Ok(())
     }
@@ -692,63 +710,78 @@ impl PairingClient {
 // The server
 // ---------------------------------------------------------------------------
 
-/// The pairing server: the side that holds the token and answers.
+/// The randomness one `requestPairing` needs, from a cryptographically secure source.
+#[derive(Clone)]
+pub struct PairingEntropy {
+    /// For the server's challenge.
+    pub challenge: [u8; 32],
+    /// For the `pairingAttemptId`.
+    pub attempt_id: [u8; 24],
+}
+
+impl core::fmt::Debug for PairingEntropy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PairingEntropy(<redacted>)")
+    }
+}
+
+/// The pairing server, for every node of one endpoint.
 ///
-/// It carries the two rules a request handler tends to lose — one attempt per node per
-/// second, and a response delayed by at least a second — as state rather than as
-/// discipline. `s2energy`'s S2 Connect layer has exactly these as an open issue.
+/// It takes one attempt at a time for each node, and none within a second of the last:
+/// `S2C §2`, "pairing attempts **must** be handled sequentially, such that each second only
+/// one pairing attempt can be processed for a node". Serving attempts in parallel would
+/// also give an attacker a second conversation in which to have a challenge answered.
 #[derive(Debug)]
 pub struct PairingServer {
-    local: NodeDescription,
-    local_endpoint: EndpointDescription,
+    endpoint: EndpointDescription,
     binding: HmacBinding,
     s2_message_versions: Vec<ProtocolVersion>,
-    protocols: Vec<CommunicationProtocol>,
-    /// The attempt currently in flight, if any.
+    communication: Option<CommunicationServer>,
+    /// By node of this endpoint, so there are never more than it hosts.
+    slots: BTreeMap<NodeId, Slot>,
+}
+
+#[derive(Debug)]
+struct Slot {
+    /// When this node takes the next attempt.
+    free_at: Timestamp,
     attempt: Option<Attempt>,
-    /// When the last attempt for this node finished, for the rate limit.
-    last_finished: Option<Timestamp>,
-    /// The answer we owe the client, held until the mandatory second has elapsed.
-    pending: Option<(Timestamp, PairingAccepted)>,
 }
 
 #[derive(Debug)]
 struct Attempt {
     id: PairingAttemptId,
-    started: Timestamp,
-    /// `C_s`, kept so the client's `R_s` can be checked against it.
+    issued: Timestamp,
+    /// The `R_s` that proves the client holds the token.
     expected_response: ChallengeResponse,
+    local: Role,
     client: NodeDescription,
     client_endpoint: EndpointDescription,
     s2_message_versions: Vec<ProtocolVersion>,
-    details: Option<ConnectionDetails>,
-    verified: bool,
-    /// Whether the *client* will be the communication server — 6B — rather than this
-    /// node — 6A. Decided from the two deployments when the attempt starts, so a client
-    /// that takes the other branch is refused rather than obeyed.
-    client_is_communication_server: bool,
+    communication_server: Role,
+    progress: Progress,
+}
+
+#[derive(Debug)]
+enum Progress {
+    /// Waiting for `R_s`.
+    Challenged,
+    /// The client is authenticated and the details are exchanged.
+    Details(ConnectionDetails),
+    /// Answered, and kept so that a repeated `finalizePairing` hears the same.
+    Finished { success: bool },
 }
 
 impl PairingServer {
-    /// A server for one node, bound to the identity clients will verify against.
+    /// A server bound to the identity clients verify against.
     #[must_use]
-    pub fn new(
-        local: NodeDescription,
-        local_endpoint: EndpointDescription,
-        binding: HmacBinding,
-    ) -> Self {
+    pub fn new(endpoint: EndpointDescription, binding: HmacBinding) -> Self {
         Self {
-            local,
-            local_endpoint,
+            endpoint,
             binding,
-            s2_message_versions: alloc::vec![
-                crate::types::WireProfile::V1_0_0.connect_version(),
-                crate::types::WireProfile::V0_0_2Beta.connect_version(),
-            ],
-            protocols: alloc::vec![CommunicationProtocol::WebSocket],
-            attempt: None,
-            last_finished: None,
-            pending: None,
+            s2_message_versions: default_versions(),
+            communication: None,
+            slots: BTreeMap::new(),
         }
     }
 
@@ -759,64 +792,88 @@ impl PairingServer {
         self
     }
 
-    /// Steps 2 and 3: handle `requestPairing`.
+    /// Be the communication server for the clients the roles and deployments make a
+    /// communication client. Without this, such a client is refused.
+    #[must_use]
+    pub fn with_communication_server(mut self, communication: CommunicationServer) -> Self {
+        self.communication = Some(communication);
+        self
+    }
+
+    /// This endpoint's own description.
+    #[must_use]
+    pub fn endpoint(&self) -> &EndpointDescription {
+        &self.endpoint
+    }
+
+    /// Steps 2 and 3: handle `requestPairing` for `local`, whose active pairing token is
+    /// `token`.
     ///
-    /// Returns the `200` body **and the instant before which it may not be sent**. The
-    /// delay is not advisory: with a four-character token there are 14.7 million
-    /// possibilities, and one guess per second is the difference between a brute force
-    /// taking months and taking an afternoon.
-    ///
-    /// A refusal consumes the rate-limit slot just as a success does, which is what makes
-    /// the limit worth anything.
+    /// Returns the `200` body **and the instant before which it may not be sent**: `S2C §2`,
+    /// "the server **must** enforce a mandatory delay of one second". A refusal costs the
+    /// node's slot as well.
     ///
     /// # Errors
     ///
-    /// [`ConnectError::RateLimited`] should become `503`; a [`PairingRefused`] carried in
-    /// [`ConnectError::Refused`] should become `400` with that body.
+    /// [`ConnectError::RateLimited`] is a `503`; [`ConnectError::Refused`] is a `400` with
+    /// that body.
     pub fn request_pairing(
         &mut self,
+        local: &NodeDescription,
+        token: Option<&PairingToken>,
         request: &PairingRequest,
-        token: &PairingToken,
-        server_challenge: &[u8],
-        attempt_id: PairingAttemptId,
+        entropy: &PairingEntropy,
         now: Timestamp,
     ) -> Result<(Timestamp, PairingAccepted), ConnectError> {
-        if let Some(attempt) = &self.attempt
-            && now.saturating_duration_since(attempt.started) <= PAIRING_BUDGET
-        {
-            return Err(ConnectError::RateLimited);
+        if let Some(slot) = self.slots.get(&local.id) {
+            let wait = slot.free_at.saturating_duration_since(now);
+            // Longer than any wait there is: the clock was set back.
+            let longest = PAIRING_BUDGET.saturating_add(MINIMUM_SERVER_DELAY);
+            if !wait.is_zero() && wait <= longest {
+                return Err(ConnectError::RateLimited);
+            }
         }
-        if let Some(finished) = self.last_finished
-            && now.saturating_duration_since(finished) < MINIMUM_SERVER_DELAY
-        {
-            return Err(ConnectError::RateLimited);
-        }
-
-        let result = self.answer(request, token, server_challenge, attempt_id, now);
-        if result.is_err() {
-            self.last_finished = Some(now);
-            self.attempt = None;
-        }
+        let later = |from: Timestamp, by| from.checked_add(by).unwrap_or(from);
+        let send_after = later(now, MINIMUM_SERVER_DELAY);
+        let (free_at, attempt, result) = match self.answer(local, token, request, entropy) {
+            Ok((mut attempt, accepted)) => {
+                // `S2C §Interruption of the process`: fifteen seconds "since it was issued".
+                attempt.issued = send_after;
+                let free_at = later(send_after, PAIRING_BUDGET);
+                (free_at, Some(attempt), Ok((send_after, accepted)))
+            }
+            Err(e) => (send_after, None, Err(e)),
+        };
+        self.slots.insert(local.id, Slot { free_at, attempt });
         result
     }
 
     fn answer(
-        &mut self,
+        &self,
+        local: &NodeDescription,
+        token: Option<&PairingToken>,
         request: &PairingRequest,
-        token: &PairingToken,
-        server_challenge: &[u8],
-        attempt_id: PairingAttemptId,
-        now: Timestamp,
-    ) -> Result<(Timestamp, PairingAccepted), ConnectError> {
+        entropy: &PairingEntropy,
+    ) -> Result<(Attempt, PairingAccepted), ConnectError> {
         use PairingErrorMessage as E;
 
-        // The checks in the order `S2C §1. Request pairing` tabulates them.
-        if !self
-            .local
-            .role
-            .can_pair_with(request.client_node_description.role)
-        {
+        let client = &request.client_node_description;
+        let client_deployment = request.client_endpoint_description.deployment;
+        let communication_server =
+            communication_server(local.role, self.endpoint.deployment, client_deployment);
+
+        // In the order `S2C §1. Request pairing` tabulates them.
+        if request.node_id.is_some() && request.node_id_alias.is_some() {
+            return Err(refused(E::ParsingError));
+        }
+        let client_challenge = super::base64_decode(&request.client_hmac_challenge)
+            .filter(|challenge| challenge.len() >= 32)
+            .ok_or_else(|| refused(E::ParsingError))?;
+        if !local.role.can_pair_with(client.role) {
             return Err(refused(E::InvalidCombinationOfRoles));
+        }
+        if communication_server == local.role && self.communication.is_none() {
+            return Err(refused(E::Other));
         }
         if !request
             .supported_hmac_hashing_algorithms
@@ -826,261 +883,299 @@ impl PairingServer {
         }
         if !request
             .supported_communication_protocols
-            .iter()
-            .any(|p| self.protocols.contains(p))
+            .contains(&CommunicationProtocol::WebSocket)
+            && !request.force_pairing
         {
             return Err(refused(E::IncompatibleCommunicationProtocols));
         }
-        // A version mismatch is refusable, but `forcePairing` overrides it: the nodes
-        // pair now and talk after a software update.
-        let common = request
+        let s2_message_versions = request
             .supported_s2_message_versions
             .iter()
             .filter(|v| self.s2_message_versions.iter().any(|ours| ours.matches(v)))
             .cloned()
             .collect::<Vec<_>>();
-        if common.is_empty() && !request.force_pairing {
+        if s2_message_versions.is_empty() && !request.force_pairing {
             return Err(refused(E::IncompatibleS2MessageVersions));
         }
-        if request.node_id.is_some() && request.node_id_alias.is_some() {
-            return Err(refused(E::ParsingError));
+        let token = token.ok_or_else(|| refused(E::NoValidPairingTokenOnPairingServer))?;
+        // "Is this is a WAN pairing server for a LAN endpoint, does the client have a WAN
+        // deployment?"
+        if matches!(self.binding, HmacBinding::DomainName(_))
+            && self.endpoint.deployment == Some(Deployment::Lan)
+            && client_deployment != Some(Deployment::Wan)
+        {
+            return Err(refused(E::Other));
+        }
+        if is_server_challenge(token, &client_challenge) {
+            return Err(refused(E::Other));
         }
 
-        let client_challenge = super::base64_decode(&request.client_hmac_challenge)
-            .ok_or_else(|| refused(E::ParsingError))?;
-        // `R_c`: prove to the client that we hold the token and are the identity it
-        // reached.
-        let client_response = ChallengeResponse::compute(&client_challenge, token, &self.binding)?;
-        // `C_s` / the response we will expect back in step 6.
-        let expected_response = ChallengeResponse::compute(server_challenge, token, &self.binding)?;
-
+        let server_challenge = server_challenge(token, &entropy.challenge)?;
+        let id = PairingAttemptId::from_entropy(&entropy.attempt_id);
         let accepted = PairingAccepted {
-            pairing_attempt_id: attempt_id.clone(),
-            server_node_description: self.local.clone(),
-            server_endpoint_description: self.local_endpoint.clone(),
+            pairing_attempt_id: id.clone(),
+            server_node_description: local.clone(),
+            server_endpoint_description: self.endpoint.clone(),
             selected_hmac_hashing_algorithm: HmacHashingAlgorithm::Sha256,
-            client_hmac_challenge_response: client_response.as_base64(),
-            server_hmac_challenge: super::base64_encode(server_challenge),
+            client_hmac_challenge_response: ChallengeResponse::compute(
+                &client_challenge,
+                token,
+                &self.binding,
+            )?
+            .as_base64(),
+            server_hmac_challenge: super::base64_encode(&server_challenge),
         };
-
-        let client_deployment = request
-            .client_endpoint_description
-            .deployment
-            .unwrap_or(Deployment::Lan);
-        let own_deployment = self.local_endpoint.deployment.unwrap_or(Deployment::Lan);
-        let (cem, rm) = if self.local.role == Role::Cem {
-            (own_deployment, client_deployment)
-        } else {
-            (client_deployment, own_deployment)
-        };
-        let client_is_communication_server =
-            Deployment::communication_server(cem, rm) == request.client_node_description.role;
-
-        self.attempt = Some(Attempt {
-            id: attempt_id,
-            started: now,
-            expected_response,
-            client: request.client_node_description.clone(),
+        let attempt = Attempt {
+            id,
+            issued: Timestamp::from_unix(0, 0),
+            expected_response: ChallengeResponse::compute(&server_challenge, token, &self.binding)?,
+            local: local.role,
+            client: client.clone(),
             client_endpoint: request.client_endpoint_description.clone(),
-            s2_message_versions: common,
-            details: None,
-            verified: false,
-            client_is_communication_server,
-        });
-        let send_after = now.checked_add(MINIMUM_SERVER_DELAY).unwrap_or(now);
-        self.pending = Some((send_after, accepted.clone()));
-        Ok((send_after, accepted))
+            s2_message_versions,
+            communication_server,
+            progress: Progress::Challenged,
+        };
+        Ok((attempt, accepted))
     }
 
-    /// When the driver should next do something: the moment the delayed answer becomes
-    /// sendable, or the moment the attempt's budget runs out.
-    #[must_use]
-    pub fn poll_timeout(&self) -> Option<Timestamp> {
-        self.pending.as_ref().map(|(at, _)| *at).or_else(|| {
-            self.attempt
-                .as_ref()
-                .map(|a| a.started.checked_add(PAIRING_BUDGET).unwrap_or(a.started))
+    /// Steps 7A and 8A: handle `requestConnectionDetails`, minting this pairing's first
+    /// access token from `token_entropy`. A repeated request hears the same details.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError::UnknownAttempt`] is a `401`, [`ConnectError::ChallengeFailed`] a
+    /// `403`, [`ConnectError::OutOfOrder`] a `400`. The last two end the attempt.
+    pub fn request_connection_details(
+        &mut self,
+        bearer: &str,
+        request: &ConnectionDetailsRequest,
+        token_entropy: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<ConnectionDetails, ConnectError> {
+        let details = self
+            .communication
+            .as_ref()
+            .map(|c| c.details(token_entropy));
+        self.exchange(bearer, now, |attempt| {
+            attempt.verify(&request.server_hmac_challenge_response)?;
+            if let (true, Some(details)) = (attempt.is_communication_server(), details) {
+                attempt.settle(details, |_, _| true)
+            } else {
+                Err(ConnectError::OutOfOrder {
+                    got: "requestConnectionDetails",
+                    expected: "postConnectionDetails",
+                })
+            }
         })
     }
 
-    /// Take the delayed answer, if the mandatory second has elapsed.
+    /// Steps 7B and 8B: handle `postConnectionDetails`.
     ///
-    /// Returning `None` early is the point: a driver that loops on this cannot answer
-    /// sooner than the specification allows, however tempting it is to.
-    pub fn poll_response(&mut self, now: Timestamp) -> Option<PairingAccepted> {
-        let (at, _) = self.pending.as_ref()?;
-        if now < *at {
-            return None;
-        }
-        self.pending.take().map(|(_, accepted)| accepted)
-    }
-
-    /// Authenticate a step-6-or-later request by its bearer.
+    /// # Errors
     ///
-    /// A `false` here is a `401`, and `S2C-OAS` says the client "may restart the pairing
-    /// process by calling /requestPairing again" — so it must not fail the attempt.
-    #[must_use]
-    pub fn authenticates(&self, bearer: &str) -> bool {
-        self.attempt.as_ref().is_some_and(|a| a.id.verify(bearer))
-    }
-
-    /// Steps 7A and 7B: check `serverHmacChallengeResponse`.
-    ///
-    /// A `false` here is a `403`: `S2C-OAS` — "The PairingAttempt has failed and cannot
-    /// proceed", so the attempt is dropped rather than merely refused.
-    pub fn verify_client(&mut self, response: &str, now: Timestamp) -> Result<(), ConnectError> {
-        let Some(attempt) = self.attempt.as_mut() else {
-            return Err(ConnectError::OutOfOrder {
-                got: "a challenge response",
-                expected: "the start of pairing",
-            });
-        };
-        if now.saturating_duration_since(attempt.started) > PAIRING_BUDGET {
-            self.fail(now);
-            return Err(ConnectError::Expired {
-                what: "pairing",
-                limit: PAIRING_BUDGET,
-            });
-        }
-        if !attempt.expected_response.verify(response) {
-            self.fail(now);
-            return Err(ConnectError::ChallengeFailed);
-        }
-        attempt.verified = true;
-        Ok(())
-    }
-
-    /// Whether this attempt's client is to be the communication server (6B), if an
-    /// attempt is in flight.
-    #[must_use]
-    pub fn client_is_communication_server(&self) -> Option<bool> {
-        self.attempt
-            .as_ref()
-            .map(|a| a.client_is_communication_server)
-    }
-
-    /// Step 7A: what to answer `requestConnectionDetails` with, once verified.
-    ///
-    /// Refused — and the attempt failed — when the client is the one that should be the
-    /// communication server: `S2C §Invalid interactions`, "If the server receives a wrong
-    /// HTTPS request (e.g. `/postConnectionDetails` while it was expecting
-    /// `/requestConnectionDetails`) … it **must** respond with a status 400 and consider
-    /// the pairing attempt as failed."
-    pub fn connection_details(
+    /// As [`request_connection_details`](Self::request_connection_details), and
+    /// `ParsingError` for details without the `SHA256` CA fingerprint this node must pin.
+    pub fn post_connection_details(
         &mut self,
-        details: ConnectionDetails,
-        now: Timestamp,
-    ) -> Result<ConnectionDetails, ConnectError> {
-        self.record_details(details, false, now)
-    }
-
-    /// Step 7B: record the details the client posted, once verified.
-    ///
-    /// Refused — and the attempt failed — when this node should be the communication
-    /// server, or when the details carry no `SHA256` CA fingerprint to pin.
-    pub fn accept_connection_details(
-        &mut self,
-        details: ConnectionDetails,
+        bearer: &str,
+        post: &ConnectionDetailsPost,
         now: Timestamp,
     ) -> Result<(), ConnectError> {
-        if details.ca_fingerprint().is_none() {
-            self.fail(now);
-            return Err(refused(PairingErrorMessage::ParsingError));
-        }
-        self.record_details(details, true, now).map(|_| ())
+        self.exchange(bearer, now, |attempt| {
+            attempt.verify(&post.server_hmac_challenge_response)?;
+            if attempt.is_communication_server() {
+                return Err(ConnectError::OutOfOrder {
+                    got: "postConnectionDetails",
+                    expected: "requestConnectionDetails",
+                });
+            }
+            if post.connection_details.ca_fingerprint().is_none() {
+                return Err(refused(PairingErrorMessage::ParsingError));
+            }
+            attempt.settle(post.connection_details.clone(), ConnectionDetails::is_same)
+        })
+        .map(drop)
     }
 
-    fn record_details(
-        &mut self,
-        details: ConnectionDetails,
-        posted_by_client: bool,
-        now: Timestamp,
-    ) -> Result<ConnectionDetails, ConnectError> {
-        let (verified, client_is_server) = self
-            .attempt
-            .as_ref()
-            .map(|a| (a.verified, a.client_is_communication_server))
-            .ok_or(ConnectError::OutOfOrder {
-                got: "connection details",
-                expected: "the start of pairing",
-            })?;
-        if !verified {
-            return Err(ConnectError::ChallengeFailed);
-        }
-        if client_is_server != posted_by_client {
-            let (got, expected) = if posted_by_client {
-                ("postConnectionDetails", "requestConnectionDetails")
-            } else {
-                ("requestConnectionDetails", "postConnectionDetails")
-            };
-            self.fail(now);
-            return Err(ConnectError::OutOfOrder { got, expected });
-        }
-        if let Some(attempt) = self.attempt.as_mut() {
-            attempt.details = Some(details.clone());
-        }
-        Ok(details)
-    }
-
-    /// Step 8: handle `finalizePairing`, yielding the pairing to store.
+    /// Step 9: handle `finalizePairing`, storing the pairing through `store`.
     ///
-    /// A `success: false` is not an error — it is the client saying it could not proceed —
-    /// but it yields no pairing.
-    pub fn finalize(
+    /// `Ok(None)` means there is nothing new to store: the client gave up, or repeated a
+    /// request already answered. When `store` fails, the attempt stays as it was, so the
+    /// client can repeat the request.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError::UnknownAttempt`] is a `401`; [`ConnectError::OutOfOrder`] is a `400`
+    /// and ends the attempt.
+    pub fn finalize<T, E: From<ConnectError>>(
         &mut self,
+        bearer: &str,
         body: FinalizePairing,
         now: Timestamp,
-    ) -> Result<Option<Pairing>, ConnectError> {
-        let Some(attempt) = self.attempt.take() else {
-            return Err(ConnectError::OutOfOrder {
-                got: "finalization",
-                expected: "the start of pairing",
-            });
+        store: impl FnOnce(Pairing) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        let (node, slot) = self.find(bearer, now)?;
+        let Some(attempt) = &mut slot.attempt else {
+            return Err(ConnectError::UnknownAttempt.into());
         };
-        self.last_finished = Some(now);
-        self.pending = None;
+        let stored = match (&attempt.progress, body.success) {
+            (Progress::Finished { success }, again) if *success == again => return Ok(None),
+            (Progress::Details(details), true) => Some(store(Pairing {
+                local: node,
+                remote: attempt.client.clone(),
+                remote_endpoint: attempt.client_endpoint.clone(),
+                details: details.clone(),
+                communication_server: attempt.communication_server,
+                pin: attempt.pin(details),
+                s2_message_versions: attempt.s2_message_versions.clone(),
+            })?),
+            (Progress::Challenged | Progress::Details(_), false) => None,
+            (Progress::Challenged | Progress::Finished { .. }, _) => {
+                slot.fail(now);
+                return Err(ConnectError::OutOfOrder {
+                    got: "finalizePairing",
+                    expected: "connection details",
+                }
+                .into());
+            }
+        };
+        attempt.progress = Progress::Finished {
+            success: body.success,
+        };
+        slot.release(now);
+        Ok(stored)
+    }
 
-        if now.saturating_duration_since(attempt.started) > PAIRING_BUDGET {
-            return Err(ConnectError::Expired {
-                what: "pairing",
-                limit: PAIRING_BUDGET,
-            });
+    /// Run a step that ends the attempt when it fails.
+    fn exchange<T>(
+        &mut self,
+        bearer: &str,
+        now: Timestamp,
+        step: impl FnOnce(&mut Attempt) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let (_, slot) = self.find(bearer, now)?;
+        let attempt = slot.attempt.as_mut().ok_or(ConnectError::UnknownAttempt)?;
+        let result = step(attempt);
+        if result.is_err() {
+            slot.fail(now);
         }
-        if !body.success {
-            return Ok(None);
+        result
+    }
+
+    /// The live attempt a bearer names. Every slot is examined, so the time taken does not
+    /// say which one matched.
+    fn find(&mut self, bearer: &str, now: Timestamp) -> Result<(NodeId, &mut Slot), ConnectError> {
+        let mut found = None;
+        for (node, slot) in &mut self.slots {
+            if let Some(attempt) = &slot.attempt
+                && attempt.id.verify(bearer)
+                && now.saturating_duration_since(attempt.issued) <= PAIRING_BUDGET
+            {
+                found = Some((*node, slot));
+            }
         }
-        if !attempt.verified {
-            return Err(ConnectError::ChallengeFailed);
-        }
-        let details = attempt.details.ok_or(ConnectError::OutOfOrder {
-            got: "finalization",
-            expected: "connection details",
-        })?;
-        let client_deployment = attempt
-            .client_endpoint
-            .deployment
-            .unwrap_or(Deployment::Lan);
-        let own_deployment = self.local_endpoint.deployment.unwrap_or(Deployment::Lan);
-        let (cem, rm) = if self.local.role == Role::Cem {
-            (own_deployment, client_deployment)
-        } else {
-            (client_deployment, own_deployment)
-        };
-        Ok(Some(Pairing {
-            local: self.local.id,
-            remote: attempt.client,
-            remote_endpoint: attempt.client_endpoint,
-            details,
-            communication_server: Deployment::communication_server(cem, rm),
-            s2_message_versions: attempt.s2_message_versions,
-        }))
+        found.ok_or(ConnectError::UnknownAttempt)
+    }
+}
+
+impl Slot {
+    /// The attempt is over: the next may start in a second.
+    fn release(&mut self, now: Timestamp) {
+        self.free_at = now.checked_add(MINIMUM_SERVER_DELAY).unwrap_or(now);
     }
 
     fn fail(&mut self, now: Timestamp) {
         self.attempt = None;
-        self.pending = None;
-        self.last_finished = Some(now);
+        self.release(now);
     }
+}
+
+impl Attempt {
+    fn is_communication_server(&self) -> bool {
+        self.communication_server == self.local
+    }
+
+    fn pin(&self, details: &ConnectionDetails) -> Option<Fingerprint> {
+        let web = self.client_endpoint.deployment == Some(Deployment::Wan);
+        (!self.is_communication_server() && !web)
+            .then(|| details.ca_fingerprint())
+            .flatten()
+    }
+
+    fn verify(&self, response: &str) -> Result<(), ConnectError> {
+        if self.expected_response.verify(response) {
+            Ok(())
+        } else {
+            Err(ConnectError::ChallengeFailed)
+        }
+    }
+
+    /// Record the details, or answer a repeated request with those already recorded.
+    fn settle(
+        &mut self,
+        details: ConnectionDetails,
+        is_repeat: impl FnOnce(&ConnectionDetails, &ConnectionDetails) -> bool,
+    ) -> Result<ConnectionDetails, ConnectError> {
+        match &self.progress {
+            Progress::Challenged => {
+                self.progress = Progress::Details(details.clone());
+                Ok(details)
+            }
+            Progress::Details(settled) if is_repeat(settled, &details) => Ok(settled.clone()),
+            Progress::Details(_) | Progress::Finished { .. } => Err(ConnectError::OutOfOrder {
+                got: "connection details",
+                expected: PairingStep::DetailsExchanged.name(),
+            }),
+        }
+    }
+}
+
+/// How many bytes of a server challenge are its mark.
+const MARK: usize = 16;
+
+/// The mark a server puts on its own challenges, under the pairing token.
+fn mark(token: &PairingToken, nonce: &[u8]) -> Result<[u8; 32], ConnectError> {
+    use hmac::Mac as _;
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(token.as_bytes())
+        .map_err(|_| ConnectError::ChallengeFailed)?;
+    mac.update(b"s2-kit server challenge");
+    mac.update(nonce);
+    Ok(mac.finalize().into_bytes().into())
+}
+
+/// `C_s`: a nonce, and a mark every server holding `token` recognises.
+///
+/// `R_c` and `R_s` are the same function of the challenge, so a client without the token
+/// could send `C_s` back as its own `C_c`, to another node with this token or to another
+/// process serving this one, and read off the `R_s` it needs.
+fn server_challenge(token: &PairingToken, nonce: &[u8; 32]) -> Result<Vec<u8>, ConnectError> {
+    let mut challenge = nonce.to_vec();
+    challenge.extend(mark(token, nonce)?.iter().take(MARK));
+    Ok(challenge)
+}
+
+/// Whether a client's challenge is one a server made for this token.
+fn is_server_challenge(token: &PairingToken, challenge: &[u8]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    // HMAC pads its key with zeros to a block, so a challenge with zeros added or trailing
+    // zeros removed has the same response. Compare the block.
+    let used = challenge
+        .iter()
+        .rposition(|b| *b != 0)
+        .map_or(0, |last| last + 1);
+    let mut block = [0u8; 32 + MARK];
+    let (Some(challenge), true) = (challenge.get(..used), used <= block.len()) else {
+        return false;
+    };
+    for (to, from) in block.iter_mut().zip(challenge) {
+        *to = *from;
+    }
+    let (nonce, presented) = block.split_at(32);
+    mark(token, nonce).is_ok_and(|mark| {
+        let (expected, _) = mark.split_at(MARK);
+        expected.ct_eq(presented).into()
+    })
 }
 
 fn refused(message: PairingErrorMessage) -> ConnectError {
@@ -1094,28 +1189,31 @@ fn refused(message: PairingErrorMessage) -> ConnectError {
 mod tests {
     use super::*;
     use crate::connect::proto::{PairingCode, TokenKind};
-    // Explicit because the crate is `no_std`: without `std` there is no prelude to take
-    // `.to_string()` from, and `cargo test --lib --no-default-features` is a CI job.
     use alloc::string::ToString;
 
     const CLIENT_CHALLENGE: [u8; 32] = [0xA5; 32];
-    const SERVER_CHALLENGE: [u8; 32] = [0x5A; 32];
-    const ATTEMPT: [u8; 24] = [0x33; 24];
 
     fn binding() -> HmacBinding {
-        HmacBinding::DomainName("pairing.example.com".to_string())
+        HmacBinding::LeafFingerprint(Fingerprint::from_bytes([7; 32]))
     }
 
     fn code() -> PairingCode {
-        PairingCode::parse("evse7-A1b2C3", TokenKind::Static).expect("a legal code")
+        PairingCode::parse("evse7-A1b2C3", TokenKind::Static).unwrap()
+    }
+
+    fn entropy(seed: u8) -> PairingEntropy {
+        PairingEntropy {
+            challenge: [seed; 32],
+            attempt_id: [seed; 24],
+        }
     }
 
     fn node(id: &str, role: Role) -> NodeDescription {
         NodeDescription {
-            id: NodeId::parse(id).expect("a legal id"),
+            id: NodeId::parse(id).unwrap(),
             brand: "Acme".to_string(),
             logo_url: None,
-            kind: if role == Role::Cem { "CEM" } else { "EVSE" }.to_string(),
+            kind: "EVSE".to_string(),
             model_name: "Charger 9000".to_string(),
             user_defined_name: None,
             role,
@@ -1130,592 +1228,585 @@ mod tests {
         }
     }
 
-    fn details() -> ConnectionDetails {
-        ConnectionDetails::new(
-            "https://pairing.example.com/",
-            AccessToken::from_entropy(&[1u8; 32]).expect("32 bytes"),
-        )
-        .with_ca_fingerprint(&[0xCA; 32])
+    fn communication() -> CommunicationServer {
+        CommunicationServer {
+            initiate_session_url: "https://hub.local/".to_string(),
+            websocket_url: "wss://hub.local/s2".to_string(),
+            ca: Fingerprint::from_bytes([0xCA; 32]),
+        }
     }
 
     fn t(secs: i64) -> Timestamp {
         Timestamp::from_unix(1_700_000_000 + secs, 0)
     }
 
-    fn attempt_id() -> PairingAttemptId {
-        PairingAttemptId::from_entropy(&ATTEMPT).expect("24 bytes")
-    }
-
-    /// Both sides, driven end to end the way a real pairing runs: a WAN CEM as the
-    /// pairing client, a LAN RM as the pairing server, so the RM is the pairing server
-    /// and the CEM the communication server (6B).
+    /// A LAN CEM as the pairing client and an RM as the pairing server. The RM is the
+    /// communication server when it is in the WAN (6A), the CEM when not (6B).
     struct Run {
         client: PairingClient,
         server: PairingServer,
+        rm: NodeDescription,
     }
 
-    fn setup(
-        client_role: Role,
-        client_deployment: Deployment,
-        server_deployment: Deployment,
-    ) -> Run {
-        Run {
-            client: PairingClient::start(
-                node("cem-1", client_role),
-                endpoint(client_deployment),
-                code(),
-                t(0),
-            ),
-            server: PairingServer::new(
-                node("rm-1", client_role.other()),
-                endpoint(server_deployment),
-                binding(),
-            ),
+    impl Run {
+        fn new(server_deployment: Deployment) -> Self {
+            Self {
+                client: PairingClient::new(
+                    node("cem-1", Role::Cem),
+                    endpoint(Deployment::Lan),
+                    code(),
+                ),
+                server: PairingServer::new(endpoint(server_deployment), binding())
+                    .with_communication_server(communication()),
+                rm: node("rm-1", Role::Rm),
+            }
+        }
+
+        fn request(&mut self) -> PairingRequest {
+            self.client.request_pairing(&CLIENT_CHALLENGE).unwrap()
+        }
+
+        fn ask(
+            &mut self,
+            request: &PairingRequest,
+            seed: u8,
+            now: Timestamp,
+        ) -> Result<(Timestamp, PairingAccepted), ConnectError> {
+            self.server
+                .request_pairing(&self.rm, Some(&code().token), request, &entropy(seed), now)
+        }
+
+        /// Steps 1 to 5, the request at `t(0)` and its answer at `t(1)`.
+        fn accepted(&mut self) -> (NextStep, String) {
+            let request = self.request();
+            let (_, accepted) = self.ask(&request, 1, t(0)).unwrap();
+            let next = self
+                .client
+                .accept(accepted, &binding(), Deployment::Lan, t(1))
+                .unwrap();
+            let bearer = self.client.attempt_id().unwrap().as_str().to_string();
+            (next, bearer)
+        }
+
+        /// 6B and 7B.
+        fn posted(&mut self) -> (String, ConnectionDetailsPost) {
+            let (_, bearer) = self.accepted();
+            let post = self
+                .client
+                .post_connection_details(&communication(), &[9; 32], t(1))
+                .unwrap();
+            self.server
+                .post_connection_details(&bearer, &post, t(1))
+                .unwrap();
+            (bearer, post)
+        }
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn keep(pairing: Pairing) -> Result<Pairing, ConnectError> {
+        Ok(pairing)
+    }
+
+    const DONE: FinalizePairing = FinalizePairing { success: true };
+    const GIVEN_UP: FinalizePairing = FinalizePairing { success: false };
+
+    fn reason<T: core::fmt::Debug>(result: Result<T, ConnectError>) -> PairingErrorMessage {
+        match result {
+            Err(ConnectError::Refused(refused)) => refused.error_message,
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn a_pairing_runs_to_completion_and_both_sides_agree() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-
-        // 1–3.
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (send_after, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-        assert_eq!(send_after, t(1));
-        let accepted = {
-            assert!(server.poll_response(t(0)).is_none());
-            server.poll_response(t(1)).unwrap_or(accepted)
-        };
-
-        // 4–5. Both LAN, so the CEM is the communication server: the client posts.
-        let next = client
-            .accept(accepted, binding(), Deployment::Lan, t(1))
+    fn a_lan_cem_posts_its_details_and_both_sides_agree() {
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        let (send_after, accepted) = run.ask(&request, 1, t(0)).unwrap();
+        assert_eq!(send_after, t(1), "the mandatory second");
+        let next = run
+            .client
+            .accept(accepted, &binding(), Deployment::Lan, t(1))
             .unwrap();
         assert_eq!(next, NextStep::PostConnectionDetails);
-
-        // 6B–7B.
-        let post = client.post_connection_details(details(), t(1)).unwrap();
-        assert!(server.authenticates(client.attempt_id().unwrap().as_str()));
-        server
-            .verify_client(&post.server_hmac_challenge_response, t(1))
+        let post = run
+            .client
+            .post_connection_details(&communication(), &[9; 32], t(1))
             .unwrap();
-        server
-            .accept_connection_details(post.connection_details, t(1))
+        let bearer = run.client.attempt_id().unwrap().clone();
+        run.server
+            .post_connection_details(bearer.as_str(), &post, t(1))
+            .unwrap();
+        let (body, mine) = run.client.finalize(t(2)).unwrap();
+        let theirs = run
+            .server
+            .finalize(bearer.as_str(), body, t(2), keep)
+            .unwrap()
             .unwrap();
 
-        // 8.
-        let (body, mine) = client.finalize(t(2)).unwrap();
-        assert!(body.success);
-        let theirs = server.finalize(body, t(2)).unwrap().expect("a pairing");
-
-        assert_eq!(client.step(), PairingStep::Paired);
-        assert_eq!(mine.remote.id, theirs.local);
-        assert_eq!(theirs.remote.id, mine.local);
-        assert_eq!(mine.communication_server, Role::Cem);
-        assert_eq!(theirs.communication_server, Role::Cem);
+        assert_eq!(run.client.step(), PairingStep::Paired);
+        assert_eq!(
+            (mine.remote.id, theirs.remote.id),
+            (theirs.local, mine.local)
+        );
+        assert!(mine.is_communication_server() && !theirs.is_communication_server());
+        assert!(mine.details.is_same(&theirs.details));
+        assert_eq!(theirs.peer().unwrap().pin, Some(communication().ca));
+        assert!(mine.peer().is_none());
     }
 
     #[test]
     fn a_wan_pairing_server_supplies_the_details_instead() {
-        // The RM is in the WAN, so it is the communication server and the client asks.
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Wan);
-
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-        let next = client
-            .accept(accepted, binding(), Deployment::Lan, t(1))
-            .unwrap();
+        let mut run = Run::new(Deployment::Wan);
+        let (next, bearer) = run.accepted();
         assert_eq!(next, NextStep::RequestConnectionDetails);
-
-        let ask = client.request_connection_details().unwrap();
-        server
-            .verify_client(&ask.server_hmac_challenge_response, t(1))
+        let ask = run.client.request_connection_details().unwrap();
+        let details = run
+            .server
+            .request_connection_details(&bearer, &ask, &[9; 32], t(1))
             .unwrap();
-        let given = server.connection_details(details(), t(1)).unwrap();
-        client.connection_details(given, t(1)).unwrap();
-        let (body, pairing) = client.finalize(t(2)).unwrap();
-        assert_eq!(pairing.communication_server, Role::Rm);
-        assert!(server.finalize(body, t(2)).unwrap().is_some());
+        let ca = Fingerprint::from_bytes([3; 32]);
+        run.client
+            .connection_details(details, Some(ca), t(1))
+            .unwrap();
+        let (body, mine) = run.client.finalize(t(2)).unwrap();
+        let theirs = run
+            .server
+            .finalize(&bearer, body, t(2), keep)
+            .unwrap()
+            .unwrap();
+        assert!(!mine.is_communication_server() && theirs.is_communication_server());
+        assert_eq!(mine.peer().unwrap().pin, Some(ca));
+        assert!(theirs.peer().is_none());
+        assert!(mine.details.is_same(&theirs.details));
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_the_communication_server_refuses_to_be() {
+        let mut run = Run::new(Deployment::Wan);
+        run.server.communication = None;
+        let request = run.request();
+        assert_eq!(
+            reason(run.ask(&request, 1, t(0))),
+            PairingErrorMessage::Other
+        );
     }
 
     #[test]
     fn a_server_that_omits_its_deployment_is_taken_to_be_where_it_was_reached() {
-        // A LAN CEM pairing with a WAN RM that leaves `deployment` out. Defaulting the
-        // absent value to LAN made the CEM the communication server and the client posted
-        // details the server never asked for — the WAN node is the server
-        // (`S2C §Mapping`), and the client reached it as one.
-        let outcome = |reached: Deployment| {
-            let Run {
-                mut client,
-                mut server,
-            } = setup(Role::Cem, Deployment::Lan, Deployment::Wan);
-            let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-            let (_, mut accepted) = server
-                .request_pairing(
-                    &request,
-                    &code().token,
-                    &SERVER_CHALLENGE,
-                    attempt_id(),
-                    t(0),
-                )
-                .unwrap();
+        for (reached, expected) in [
+            (Deployment::Wan, NextStep::RequestConnectionDetails),
+            (Deployment::Lan, NextStep::PostConnectionDetails),
+        ] {
+            let mut run = Run::new(Deployment::Wan);
+            let request = run.request();
+            let (_, mut accepted) = run.ask(&request, 1, t(0)).unwrap();
             accepted.server_endpoint_description.deployment = None;
-            client.accept(accepted, binding(), reached, t(1)).unwrap()
-        };
-        assert_eq!(outcome(Deployment::Wan), NextStep::RequestConnectionDetails);
-        assert_eq!(outcome(Deployment::Lan), NextStep::PostConnectionDetails);
+            let next = run.client.accept(accepted, &binding(), reached, t(1));
+            assert_eq!(next.unwrap(), expected);
+        }
     }
 
     #[test]
-    fn the_wrong_branch_of_step_six_fails_the_attempt() {
-        // `S2C §Invalid interactions`: "/postConnectionDetails while it was expecting
-        // /requestConnectionDetails … must respond with a status 400 and consider the
-        // pairing attempt as failed." Here the server is the WAN RM, so 6A is expected and
-        // a client that posts its own details instead is refused, and the attempt is over.
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Wan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-        client
-            .accept(accepted, binding(), Deployment::Lan, t(1))
-            .unwrap();
-        let ask = client.request_connection_details().unwrap();
-        server
-            .verify_client(&ask.server_hmac_challenge_response, t(1))
-            .unwrap();
-        assert_eq!(server.client_is_communication_server(), Some(false));
+    fn a_request_out_of_turn_fails_the_attempt() {
+        // `S2C §Invalid interactions`: "it **must** respond with a status 400 and consider
+        // the pairing attempt as failed."
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        let ask = run.client.request_connection_details().unwrap();
         assert!(matches!(
-            server.accept_connection_details(details(), t(1)),
+            run.server
+                .request_connection_details(&bearer, &ask, &[9; 32], t(1)),
             Err(ConnectError::OutOfOrder { .. })
         ));
+        assert!(matches!(
+            run.server.finalize(&bearer, GIVEN_UP, t(1), keep),
+            Err(ConnectError::UnknownAttempt)
+        ));
+
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        for expected_status in ["400", "401"] {
+            let status = match run.server.finalize(&bearer, DONE, t(1), keep) {
+                Err(ConnectError::OutOfOrder { .. }) => "400",
+                Err(ConnectError::UnknownAttempt) => "401",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(status, expected_status);
+        }
+    }
+
+    #[test]
+    fn a_repeated_request_hears_the_same_answer() {
+        // "The only exception is receiving the same request twice."
+        let mut run = Run::new(Deployment::Wan);
+        let (_, bearer) = run.accepted();
+        let ask = run.client.request_connection_details().unwrap();
+        let mut details = |seed| {
+            run.server
+                .request_connection_details(&bearer, &ask, &[seed; 32], t(1))
+                .unwrap()
+        };
+        assert!(details(8).is_same(&details(9)));
+
+        let mut run = Run::new(Deployment::Lan);
+        let (bearer, mut post) = run.posted();
+        run.server
+            .post_connection_details(&bearer, &post, t(1))
+            .unwrap();
         assert!(
-            server.client_is_communication_server().is_none(),
-            "the attempt is failed, not merely refused"
+            run.server
+                .finalize(&bearer, DONE, t(2), keep)
+                .unwrap()
+                .is_some()
         );
+        assert!(
+            run.server
+                .finalize(&bearer, DONE, t(3), keep)
+                .unwrap()
+                .is_none(),
+            "answered, and not stored again"
+        );
+        // Not the same request.
+        post.connection_details.initiate_session_url = "https://elsewhere.local/".to_string();
+        assert!(
+            run.server
+                .post_connection_details(&bearer, &post, t(3))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn details_change_only_by_a_new_attempt() {
+        let mut run = Run::new(Deployment::Lan);
+        let (bearer, mut post) = run.posted();
+        post.connection_details.access_token = AccessToken::from_entropy(&[0; 32]);
+        assert!(
+            run.server
+                .post_connection_details(&bearer, &post, t(1))
+                .is_err()
+        );
+        assert!(run.server.finalize(&bearer, DONE, t(1), keep).is_err());
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_be_stored_can_be_finalized_again() {
+        let mut run = Run::new(Deployment::Lan);
+        let (bearer, _) = run.posted();
+        let full: Result<Option<()>, _> = run
+            .server
+            .finalize(&bearer, DONE, t(2), |_| Err(ConnectError::Internal));
+        assert!(matches!(full, Err(ConnectError::Internal)));
+        assert!(
+            run.server
+                .finalize(&bearer, DONE, t(3), keep)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_client_that_gives_up_frees_the_node() {
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        assert!(
+            run.server
+                .finalize(&bearer, GIVEN_UP, t(2), keep)
+                .unwrap()
+                .is_none()
+        );
+        let request = Run::new(Deployment::Lan).request();
+        assert!(run.ask(&request, 2, t(2)).is_err(), "a second apart");
+        assert!(run.ask(&request, 2, t(3)).is_ok());
     }
 
     #[test]
     fn posted_details_without_a_ca_fingerprint_are_refused() {
-        // "The key `SHA256` must always be provided": without it the pairing server has
-        // nothing to pin when it becomes the communication client.
-        let bare = ConnectionDetails::new("https://cem.local/", AccessToken::new("x".repeat(43)));
-        assert!(bare.ca_fingerprint().is_none());
-        let pinned = bare.clone().with_ca_fingerprint(&[0xAB; 32]);
-        assert_eq!(pinned.ca_fingerprint(), Some([0xAB; 32]));
-        assert_eq!(
-            pinned
-                .certificate_fingerprint
-                .get("SHA256")
-                .map(String::as_str),
-            Some("ab".repeat(32).as_str()),
-            "plain lowercase hexadecimal on the wire"
-        );
-        // Colons and capitals are still read.
-        let mut colons = bare;
-        colons
+        // "The key `SHA256` must always be provided."
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        let mut post = run
+            .client
+            .post_connection_details(&communication(), &[9; 32], t(1))
+            .unwrap();
+        let ca = post
+            .connection_details
             .certificate_fingerprint
-            .insert("SHA256".to_string(), alloc::vec!["AB"; 32].join(":"));
-        assert_eq!(colons.ca_fingerprint(), Some([0xAB; 32]));
-    }
-
-    #[test]
-    fn the_response_may_not_be_sent_before_the_mandatory_second() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-
-        assert_eq!(server.poll_timeout(), Some(t(1)));
-        assert!(server.poll_response(t(0)).is_none());
-        assert!(
-            server
-                .poll_response(Timestamp::from_unix(1_700_000_000, 999_000_000))
-                .is_none()
+            .remove("SHA256");
+        assert_eq!(ca, Some("ca".repeat(32)), "plain lowercase hexadecimal");
+        assert_eq!(
+            reason(run.server.post_connection_details(&bearer, &post, t(1))),
+            PairingErrorMessage::ParsingError
         );
-        assert!(server.poll_response(t(1)).is_some());
-        // And it is delivered once.
-        assert!(server.poll_response(t(2)).is_none());
     }
 
     #[test]
-    fn a_second_attempt_for_the_same_node_is_refused() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
+    fn a_node_takes_one_attempt_at_a_time() {
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        run.ask(&request, 1, t(0)).unwrap();
+        for at in [0, 1, 15] {
+            assert!(matches!(
+                run.ask(&request, 2, t(at)),
+                Err(ConnectError::RateLimited)
+            ));
+        }
+        // Another node of the endpoint is not affected.
+        run.rm = node("rm-2", Role::Rm);
+        assert!(run.ask(&request, 3, t(0)).is_ok());
+        run.rm = node("rm-1", Role::Rm);
+        assert!(run.ask(&request, 4, t(16)).is_ok(), "the attempt expired");
+    }
 
+    #[test]
+    fn a_refusal_costs_the_node_its_second_and_a_clock_set_back_does_not_block_it() {
+        let mut run = Run::new(Deployment::Lan);
+        let mut request = run.request();
+        request.client_node_description.role = Role::Rm;
+        assert_eq!(
+            reason(run.ask(&request, 1, t(0))),
+            PairingErrorMessage::InvalidCombinationOfRoles
+        );
         assert!(matches!(
-            server.request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(1)
-            ),
+            run.ask(&request, 1, t(0)),
             Err(ConnectError::RateLimited)
         ));
-        // Once its budget has run out, the slot frees.
-        assert!(
-            server
-                .request_pairing(
-                    &request,
-                    &code().token,
-                    &SERVER_CHALLENGE,
-                    attempt_id(),
-                    t(16)
-                )
-                .is_ok()
-        );
+        request.client_node_description.role = Role::Cem;
+        assert!(run.ask(&request, 1, t(-86_400)).is_ok());
     }
 
     #[test]
-    fn a_wrong_token_costs_the_attacker_a_second_too() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-
-        // The server answers with *its* token; a client holding the wrong one fails in
-        // step 4, not here — so the interesting failure is the reverse direction.
+    fn a_wrong_token_fails_on_whichever_side_checks_it() {
         let wrong = PairingToken::parse("Z9y8X7", TokenKind::Static).unwrap();
-        let (_, accepted) = server
-            .request_pairing(&request, &wrong, &SERVER_CHALLENGE, attempt_id(), t(0))
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        let (_, accepted) = run
+            .server
+            .request_pairing(&run.rm, Some(&wrong), &request, &entropy(1), t(0))
             .unwrap();
         assert!(matches!(
-            client.accept(accepted, binding(), Deployment::Lan, t(1)),
+            run.client
+                .accept(accepted, &binding(), Deployment::Lan, t(1)),
             Err(ConnectError::ChallengeFailed)
         ));
+        assert_eq!(run.client.step(), PairingStep::Failed);
+        assert!(
+            run.client.attempt_id().is_some(),
+            "to give the attempt up with"
+        );
 
-        // And a client that guesses wrong at step 6 kills the attempt outright.
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        let mut post = run
+            .client
+            .post_connection_details(&communication(), &[9; 32], t(1))
             .unwrap();
-        client
-            .accept(accepted, binding(), Deployment::Lan, t(1))
-            .unwrap();
-        let forged = ChallengeResponse::compute(&SERVER_CHALLENGE, &wrong, &binding())
-            .unwrap()
-            .as_base64();
+        let right = core::mem::replace(
+            &mut post.server_hmac_challenge_response,
+            ChallengeResponse::compute(&CLIENT_CHALLENGE, &wrong, &binding())
+                .unwrap()
+                .as_base64(),
+        );
         assert!(matches!(
-            server.verify_client(&forged, t(1)),
+            run.server.post_connection_details(&bearer, &post, t(1)),
             Err(ConnectError::ChallengeFailed)
         ));
-        // "The PairingAttempt has failed and cannot proceed."
-        assert!(!server.authenticates(attempt_id().as_str()));
+        // One guess per attempt.
+        post.server_hmac_challenge_response = right;
+        assert!(matches!(
+            run.server.post_connection_details(&bearer, &post, t(1)),
+            Err(ConnectError::UnknownAttempt)
+        ));
     }
 
     #[test]
     fn a_man_in_the_middle_cannot_relay_the_exchange() {
-        // The attacker terminates TLS with his own certificate, so his binding differs.
-        let attacker = HmacBinding::DomainName("pairing.example.com.evil.test".to_string());
-        let mut client = PairingClient::start(
-            node("cem-1", Role::Cem),
-            endpoint(Deployment::Lan),
-            code(),
-            t(0),
-        );
-        let mut server =
-            PairingServer::new(node("rm-1", Role::Rm), endpoint(Deployment::Lan), attacker);
-
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        // He can relay the request and compute a response — but under his own name.
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-        // The client, which binds to the name it *believes* it reached, refuses it.
+        // He terminates TLS with his own certificate, so the client's binding is his.
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        let (_, accepted) = run.ask(&request, 1, t(0)).unwrap();
+        let his = HmacBinding::LeafFingerprint(Fingerprint::from_bytes([66; 32]));
         assert!(matches!(
-            client.accept(accepted, binding(), Deployment::Lan, t(1)),
+            run.client.accept(accepted, &his, Deployment::Lan, t(1)),
             Err(ConnectError::ChallengeFailed)
         ));
-        assert_eq!(client.step(), PairingStep::Failed);
     }
 
     #[test]
-    fn the_fifteen_second_budget_is_enforced_on_both_sides() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
+    fn a_challenge_cannot_be_reflected_at_another_node_or_process() {
+        // Without the token: open an attempt, have its challenge answered as if it were a
+        // client's, and present the answer.
+        let mut victim = Run::new(Deployment::Wan);
+        let request = victim.request();
+        let (_, accepted) = victim.ask(&request, 1, t(0)).unwrap();
+        let challenge = super::super::base64_decode(&accepted.server_hmac_challenge).unwrap();
+
+        let mut padded = challenge.clone();
+        padded.extend([0; 16]);
+        for reflected in [&challenge, &padded] {
+            let mut request = request.clone();
+            request.client_hmac_challenge = super::super::base64_encode(reflected);
+            let mut same_process = Run::new(Deployment::Wan);
+            same_process.server = victim.server;
+            same_process.rm = node("rm-2", Role::Rm);
+            let answer = same_process.ask(&request, 2, t(30));
+            victim.server = same_process.server;
+            assert_eq!(reason(answer), PairingErrorMessage::Other);
+            assert_eq!(
+                reason(Run::new(Deployment::Wan).ask(&request, 3, t(0))),
+                PairingErrorMessage::Other,
+                "a process that never saw the attempt"
+            );
+            victim.server.slots.clear();
+        }
+    }
+
+    #[test]
+    fn a_mark_that_ends_in_zeros_is_still_recognised_without_them() {
+        let token = code().token;
+        let (challenge, short) = (0..=u8::MAX)
+            .flat_map(|a| (0..=u8::MAX).map(move |b| (a, b)))
+            .find_map(|(a, b)| {
+                let mut nonce = [a; 32];
+                nonce[0] = b;
+                let full = server_challenge(&token, &nonce).unwrap();
+                let (0, short) = full.split_last()? else {
+                    return None;
+                };
+                let short = short.to_vec();
+                Some((full, short))
+            })
             .unwrap();
+        let respond = |c: &[u8]| {
+            ChallengeResponse::compute(c, &token, &binding())
+                .unwrap()
+                .as_base64()
+        };
+        assert_eq!(respond(&challenge), respond(&short), "one HMAC key");
+        assert!(is_server_challenge(&token, &short));
+        assert!(!is_server_challenge(&token, &CLIENT_CHALLENGE));
+        assert!(!is_server_challenge(&token, &[0; 32]));
+    }
 
+    #[test]
+    fn the_fifteen_seconds_run_from_the_attempt_id() {
+        let mut run = Run::new(Deployment::Lan);
+        let (_, bearer) = run.accepted();
+        // Issued with the answer, at `t(1)`.
+        let post = run
+            .client
+            .post_connection_details(&communication(), &[9; 32], t(16))
+            .unwrap();
+        run.server
+            .post_connection_details(&bearer, &post, t(16))
+            .unwrap();
         assert!(matches!(
-            client.accept(accepted, binding(), Deployment::Lan, t(16)),
-            Err(ConnectError::Expired { .. })
+            run.server.finalize(&bearer, DONE, t(17), keep),
+            Err(ConnectError::UnknownAttempt)
         ));
         assert!(matches!(
-            server.verify_client("anything", t(16)),
+            run.client.finalize(t(17)),
             Err(ConnectError::Expired { .. })
         ));
     }
 
     #[test]
-    fn the_steps_cannot_be_taken_out_of_order() {
-        let Run { mut client, .. } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
+    fn the_client_cannot_take_steps_out_of_order() {
+        let mut run = Run::new(Deployment::Lan);
         assert!(matches!(
-            client.finalize(t(0)),
+            run.client.finalize(t(0)),
             Err(ConnectError::OutOfOrder { .. })
         ));
-        // And the attempt is now dead, not merely unhappy.
-        assert_eq!(client.step(), PairingStep::Failed);
-        assert!(client.request_pairing(&CLIENT_CHALLENGE).is_err());
+        assert_eq!(run.client.step(), PairingStep::Failed);
+        assert!(run.client.request_pairing(&CLIENT_CHALLENGE).is_err());
     }
 
     #[test]
-    fn two_nodes_of_the_same_role_are_refused_by_both_sides() {
-        // The server refuses in step 1, with the enumerated reason.
-        let mut client = PairingClient::start(
-            node("cem-1", Role::Cem),
-            endpoint(Deployment::Lan),
-            code(),
-            t(0),
-        );
-        let mut server = PairingServer::new(
-            node("cem-2", Role::Cem),
-            endpoint(Deployment::Lan),
-            binding(),
-        );
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let err = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap_err();
+    fn a_client_refuses_a_server_of_its_own_role() {
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        let (_, mut accepted) = run.ask(&request, 1, t(0)).unwrap();
+        accepted.server_node_description.role = Role::Cem;
         assert!(matches!(
-            err,
-            ConnectError::Refused(PairingRefused {
-                error_message: PairingErrorMessage::InvalidCombinationOfRoles,
-                ..
-            })
+            run.client
+                .accept(accepted, &binding(), Deployment::Lan, t(1)),
+            Err(ConnectError::SameRole(Role::Cem))
         ));
     }
 
     #[test]
-    fn incompatible_versions_are_refused_unless_forced() {
-        let mut client = PairingClient::start(
-            node("cem-1", Role::Cem),
-            endpoint(Deployment::Lan),
-            code(),
-            t(0),
-        )
-        .with_s2_message_versions(alloc::vec![crate::types::ProtocolVersion::new("9.9.9")]);
-        let mut server =
-            PairingServer::new(node("rm-1", Role::Rm), endpoint(Deployment::Lan), binding());
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        assert!(matches!(
-            server.request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0)
+    fn forcing_covers_protocols_and_versions_and_nothing_else() {
+        // The "Can be forced" column of `S2C §1. Request pairing`.
+        type Change = fn(&mut PairingRequest);
+        let cases: [(Change, PairingErrorMessage, bool); 4] = [
+            (
+                |r| r.supported_communication_protocols.clear(),
+                PairingErrorMessage::IncompatibleCommunicationProtocols,
+                true,
             ),
-            Err(ConnectError::Refused(PairingRefused {
-                error_message: PairingErrorMessage::IncompatibleS2MessageVersions,
-                ..
-            }))
-        ));
-
-        // Forced, it pairs anyway — the nodes cannot talk until one is updated, which is
-        // what the flag is for.
-        let mut client = PairingClient::start(
-            node("cem-1", Role::Cem),
-            endpoint(Deployment::Lan),
-            code(),
-            t(0),
-        )
-        .with_s2_message_versions(alloc::vec![crate::types::ProtocolVersion::new("9.9.9")])
-        .forcing();
-        let mut server =
-            PairingServer::new(node("rm-1", Role::Rm), endpoint(Deployment::Lan), binding());
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        assert!(
-            server
-                .request_pairing(
-                    &request,
-                    &code().token,
-                    &SERVER_CHALLENGE,
-                    attempt_id(),
-                    t(16)
-                )
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn a_client_without_sha256_is_refused() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let mut request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        request.supported_hmac_hashing_algorithms.clear();
-        assert!(matches!(
-            server.request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0)
+            (
+                |r| r.supported_s2_message_versions = alloc::vec![ProtocolVersion::new("9.9.9")],
+                PairingErrorMessage::IncompatibleS2MessageVersions,
+                true,
             ),
-            Err(ConnectError::Refused(PairingRefused {
-                error_message: PairingErrorMessage::IncompatibleHmacHashingAlgorithms,
-                ..
-            }))
-        ));
+            (
+                |r| r.supported_hmac_hashing_algorithms.clear(),
+                PairingErrorMessage::IncompatibleHmacHashingAlgorithms,
+                false,
+            ),
+            (
+                |r| r.client_hmac_challenge = super::super::base64_encode(&[1; 31]),
+                PairingErrorMessage::ParsingError,
+                false,
+            ),
+        ];
+        for (change, expected, can_be_forced) in cases {
+            let mut request = Run::new(Deployment::Lan).request();
+            change(&mut request);
+            let refused = Run::new(Deployment::Lan).ask(&request, 1, t(0));
+            assert_eq!(reason(refused), expected);
+            request.force_pairing = true;
+            let forced = Run::new(Deployment::Lan).ask(&request, 1, t(0));
+            assert_eq!(forced.is_ok(), can_be_forced, "{expected:?}");
+        }
     }
 
     #[test]
-    fn a_short_challenge_never_reaches_the_wire() {
-        let Run { mut client, .. } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        assert!(matches!(
-            client.request_pairing(&[0u8; 16]),
-            Err(ConnectError::WeakSecret { need: 32, .. })
-        ));
-    }
-
-    #[test]
-    fn the_attempt_id_is_a_bearer_and_is_compared_in_constant_time() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-
-        assert!(server.authenticates(attempt_id().as_str()));
-        assert!(!server.authenticates("something else entirely"));
-        assert!(!server.authenticates(""));
-        // 24 bytes Base64-encode to the 32 characters the specification requires.
-        assert_eq!(attempt_id().as_str().len(), PairingAttemptId::MIN_LEN);
-        assert!(PairingAttemptId::from_entropy(&[0u8; 23]).is_err());
-        // And it never prints itself.
+    fn a_node_without_an_active_token_says_so() {
+        let mut run = Run::new(Deployment::Lan);
+        let request = run.request();
+        let answer = run
+            .server
+            .request_pairing(&run.rm, None, &request, &entropy(1), t(0));
         assert_eq!(
-            alloc::format!("{:?}", attempt_id()),
-            "PairingAttemptId(<redacted>)"
+            reason(answer),
+            PairingErrorMessage::NoValidPairingTokenOnPairingServer
         );
     }
 
     #[test]
-    fn a_client_that_gives_up_says_so_and_no_pairing_is_stored() {
-        let Run {
-            mut client,
-            mut server,
-        } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let (_, accepted) = server
-            .request_pairing(
-                &request,
-                &code().token,
-                &SERVER_CHALLENGE,
-                attempt_id(),
-                t(0),
-            )
-            .unwrap();
-        client
-            .accept(accepted, binding(), Deployment::Lan, t(1))
-            .unwrap();
+    fn a_wan_server_for_a_lan_endpoint_serves_only_wan_clients() {
+        let mut run = Run::new(Deployment::Lan);
+        run.server.binding = HmacBinding::DomainName("pair.example.com".to_string());
+        let mut request = run.request();
+        assert_eq!(
+            reason(run.ask(&request, 1, t(0))),
+            PairingErrorMessage::Other
+        );
+        request.client_endpoint_description.deployment = Some(Deployment::Wan);
+        assert!(run.ask(&request, 1, t(1)).is_ok());
+    }
 
-        let body = client.abandon();
-        assert!(!body.success);
-        assert!(server.finalize(body, t(2)).unwrap().is_none());
+    #[test]
+    fn the_attempt_id_is_long_enough_and_never_prints_itself() {
+        let id = PairingAttemptId::from_entropy(&[0x33; 24]);
+        assert_eq!(id.as_str().len(), PairingAttemptId::MIN_LEN);
+        assert!(id.verify(id.as_str()) && !id.verify("") && !id.verify("something else"));
+        assert_eq!(alloc::format!("{id:?}"), "PairingAttemptId(<redacted>)");
     }
 
     #[test]
     fn the_request_body_is_the_shape_the_openapi_defines() {
-        let Run { mut client, .. } = setup(Role::Cem, Deployment::Lan, Deployment::Lan);
-        let request = client.request_pairing(&CLIENT_CHALLENGE).unwrap();
-        let json = serde_json::to_value(&request).expect("serializable");
+        let json = serde_json::to_value(Run::new(Deployment::Lan).request()).unwrap();
         for key in [
             "clientNodeDescription",
             "clientEndpointDescription",
@@ -1726,14 +1817,17 @@ mod tests {
         ] {
             assert!(json.get(key).is_some(), "missing required property {key}");
         }
-        // "may never be used at the same time" — and `forcePairing` defaults to absent.
-        assert!(json.get("nodeId").is_none());
-        assert!(json.get("nodeIdAlias").is_some());
-        assert!(json.get("forcePairing").is_none());
-        assert_eq!(
-            json["clientNodeDescription"]["role"].as_str(),
-            Some("CEM"),
-            "the role enum is spelled as the schema spells it"
-        );
+        assert_eq!(json["nodeIdAlias"], "evse7");
+        assert!(json.get("nodeId").is_none() && json.get("forcePairing").is_none());
+        assert_eq!(json["clientNodeDescription"]["role"], "CEM");
+
+        // A known identifier takes the alias's place; both are never sent.
+        let mut client =
+            PairingClient::new(node("cem-1", Role::Cem), endpoint(Deployment::Lan), code())
+                .to_node(NodeId::parse("rm-1").unwrap());
+        let json =
+            serde_json::to_value(client.request_pairing(&CLIENT_CHALLENGE).unwrap()).unwrap();
+        assert_eq!(json["nodeId"], "rm-1");
+        assert!(json.get("nodeIdAlias").is_none());
     }
 }

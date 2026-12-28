@@ -1,7 +1,8 @@
 +++
 title = "PowerMeasurement"
-description = "Message containing one or more power measurements."
+description = "Message containing one or more power measurements. PowerMeasurement in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "PowerMeasurement — S2 data model"
 generated = true
 +++
 

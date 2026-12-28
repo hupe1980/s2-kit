@@ -16,9 +16,7 @@
 )]
 
 use s2_kit::prelude::*;
-use s2_kit::session::{
-    CemConfig, CemEvent, CemSession, Negotiation, RmConfig, RmEvent, RmSession, Session, SessionSet,
-};
+use s2_kit::session::{Role, Session};
 use s2_kit::testing::{Conversation, battery_details, battery_system};
 
 fn at(s: &str) -> Timestamp {
@@ -33,7 +31,7 @@ fn start() -> Timestamp {
 ///
 /// Returns the deadlines it asked for, in order. A session that never quiesces makes this
 /// run out of steps, which is the failure we are looking for.
-fn run_on_its_own_clock<S: Session>(session: &mut S, from: Timestamp) -> Vec<Timestamp> {
+fn run_on_its_own_clock<R: Role>(session: &mut Session<R>, from: Timestamp) -> Vec<Timestamp> {
     let mut seen = Vec::new();
     let mut now = from;
     for _ in 0..1_000 {
@@ -132,7 +130,7 @@ fn a_closed_session_asks_for_nothing_more() {
     let mut cem = CemSession::new(CemConfig::default());
     cem.open(start());
     while cem.poll_transmit().is_some() {}
-    cem.transport_closed(start());
+    cem.transport_closed();
     let closed =
         core::iter::from_fn(|| cem.poll_event()).any(|e| matches!(e, CemEvent::Closed { .. }));
     assert!(closed, "a dead transport is reported");
@@ -152,7 +150,9 @@ fn an_unanswered_message_times_out_exactly_once() {
         .count();
     assert_eq!(timeouts, 1);
 
-    // Sweeping again produces nothing: the ledger entry is gone, not merely stale.
+    assert_eq!(rm.stats().ack_timeouts, 1);
+
+    // Sweeping again produces nothing.
     rm.handle_timeout(deadline);
     let again = core::iter::from_fn(|| rm.poll_event())
         .filter(|e| matches!(e, RmEvent::AckTimedOut(_)))
@@ -222,37 +222,10 @@ fn a_whole_conversation_settles() {
 }
 
 #[test]
-fn a_fleet_wakes_once_for_the_soonest_of_all_its_deadlines() {
-    let mut fleet: SessionSet<u32, RmSession> = SessionSet::new();
-    for id in 0..16 {
-        fleet.insert(id, RmSession::new(RmConfig::default(), battery_details()));
-    }
-    fleet.open_all(start());
-    let _ = fleet.drain_transmit();
-
-    let soonest = fleet
-        .poll_timeout()
-        .expect("sixteen outstanding handshakes");
-    // Every session's own deadline is at or after the set's.
-    for (_, session) in fleet.iter() {
-        if let Some(own) = session.poll_timeout() {
-            assert!(own >= soonest);
-        }
-    }
-
-    // One sweep serves all sixteen, rather than sixteen wake-ups.
-    fleet.handle_timeout(soonest);
-    assert_eq!(fleet.drain_events().len(), 16);
-    assert_eq!(fleet.poll_timeout(), None, "and then the fleet goes quiet");
-}
-
-#[test]
 fn an_s2_connect_session_has_no_handshake_deadline_at_all() {
     // Under S2 Connect the version is agreed out of band, so the first thing an RM sends
     // is its details — and the deadline structure differs from the handshake case.
-    let mut config = RmConfig::default();
-    config.negotiation = Negotiation::PreNegotiated(WireProfile::V1_0_0);
-    config.s2_connect = true;
+    let config = RmConfig::default().pre_negotiated(WireProfile::V1_0_0);
     let mut rm = RmSession::new(config, battery_details());
     rm.open(start());
     let deadlines = run_on_its_own_clock(&mut rm, start());
@@ -273,7 +246,7 @@ fn the_reconnection_hint_is_jittered_below_a_ceiling_that_grows_with_the_attempt
             let config = RmConfig::default().after_failed_attempts(attempt);
             let mut rm = RmSession::new(config, s2_kit::testing::battery_details());
             rm.open(now);
-            rm.transport_closed(now);
+            rm.transport_closed();
             rm.poll_event()
                 .into_iter()
                 .find_map(|e| match e {
@@ -300,7 +273,7 @@ fn the_reconnection_hint_is_jittered_below_a_ceiling_that_grows_with_the_attempt
                 s2_kit::testing::battery_details(),
             );
             rm.open(now);
-            rm.transport_closed(now);
+            rm.transport_closed();
             std::iter::from_fn(|| rm.poll_event())
                 .find_map(|e| match e {
                     RmEvent::Closed {

@@ -8,6 +8,140 @@ identifiers (`S2-FRBC-004`) and the `D`, `R`, `E` and `I` numbers cited from the
 their meaning, and a change to what a rule means gets a new identifier rather than a new
 definition.
 
+## [0.9.0] — 2026-12-28
+
+Breaking. An audit of the whole crate: one session engine instead of two, a validator a
+hostile peer cannot stall, a driver that loses nothing when cancelled, and an S2 Connect
+endpoint that stores before it confirms.
+
+### Breaking
+
+**Sessions**
+
+- `RmSession` and `CemSession` are `Session<Rm>` and `Session<Cem>`, their configurations
+  `Config<Rm>` and `Config<Cem>`. The trait `Session` is gone; code generic over it takes
+  `Session<R: Role>`.
+- `SessionSet` is gone. Keep a map of sessions and take the earliest `poll_timeout`.
+- `set_inbound_policy` takes a closure, `|message: &Message| -> Option<Refusal>`, in place
+  of a boxed `InboundPolicy`. `Refusal` is `Content`, `Temporary` or `Permanent`.
+- `transport_closed()` takes no `now`.
+- `Closed` has a new field `control_type`: what was active, whose fail-safe now applies.
+  `CemEvent::Refused` has a new field `instruction_id`.
+- `RmEvent::InstructionRejected` is a tuple variant holding `Box<Instructed>`.
+- `CloseReason` has new variants `TransportFailed` and `Silent`; `SendError` has
+  `DuplicateId`, `Encode` and `Acknowledgement`.
+- **⚠️ With `scheduling`, instructions still waiting when the CEM selects another control type
+  are answered `ABORTED`.** They used to be dropped in silence. One that can no longer be
+  carried out when it is due is `REJECTED` instead of `STARTED`.
+- **⚠️ Revoking an object the other side published is refused.** `S2-REV-001` is now an error.
+- **⚠️ An instruction for a resource that has published no system description is refused**, with
+  `S2-FRBC-003`, `S2-OMBC-001` or `S2-DDBC-001`. It used to arrive as unresolved.
+
+**Driver**
+
+- `Driver::step` returns `()` and takes the session as `&mut session`; `Driver::run` returns
+  the `CloseReason`. A failed transport is no longer an `Err`: the session closes, and
+  `Closed` is its last event.
+- `TextTransport` is `send_text`, `ping`, `flush`, `recv` and `close`. `recv_text` is gone.
+- `io::Error::Closed` is gone, `io::Error::TimedOut` is new.
+
+**Validation and codec**
+
+- Every table of `validate::Context` is an `Option`: `None` is "not known", `Some(&[])` is
+  "there are none". `seen_message_ids` is gone.
+- `Validate::validate_at` takes a borrowed `Path`.
+- **⚠️ `S2-PEBC-005` covers constraints that are not published.** Constraints that are
+  published but not in force when the instruction executes are the warning `S2-PEBC-008`.
+- A message without a usable `message_id` is answered `INVALID_DATA`, as the standard says,
+  instead of `INVALID_MESSAGE`. `Timestamp` holds the years 0000 to 9999.
+- `codec::encode_pretty` is gone.
+- `codec::encode` returns `Result<String, EncodeError>`. **⚠️ A non-finite number used to be
+  written as `null`.**
+- `model::resolve_transition` replaces `blocking_timers`, `transition_duration` and the
+  descriptions' `transition` methods. `WireProfile::ALL` replaces `WireProfile::all()`.
+  `ControlType::uses_operation_modes`, `CommodityQuantity::is_power` (a gas flow is none
+  either; ask `unit`), `ProtocolVersion::is_supported`, `model::energy_window` and
+  `model::supply_range_of` are gone.
+- `TranscriptEntry::kind` and the kinds in a `Finding` are `Option`: a broken line has none.
+- `tokio` no longer enables `testing`.
+
+**S2 Connect**
+
+- **⚠️ The default TLS provider is `aws-lc-rs`, not `ring`.** For `ring`, set
+  `default-features = false` and name `tls-ring`. TLS 1.3 only; HTTP/2 is gone.
+- **⚠️ A LAN endpoint must keep its certificate authority.** `SelfSignedEndpoint::generate(names)`
+  is `LanCa::generate()?.issue(names)?`; store `LanCa::to_pem` and load it with `from_pem`.
+- `PairingService`, `SessionService` and `Endpoint::new` are one `Endpoint`, made with
+  `Endpoint::lan(store, description, leaf)` or `Endpoint::wan(store, description, domain)`.
+  `as_communication_server` is `with_communication_server`, and `CommunicationServer` has a
+  new field `websocket_url`. `on_prepare_pairing` is `on_event`. `unpair_remote` is `unpair`.
+  `authorize_connection` and `register_session` are `accept_connection`.
+- `Store` is `nodes`, `pairing_token`, `pairings`, `save` and `remove`, all fallible.
+  `PairedNode` has `access: Access` in place of tokens and details. An error is a `500`, and
+  the peer keeps what it had.
+- `client::Pairing::run(code, now)` is `run(code)` and returns `proto::Pairing`.
+  `run_with_entropy` is `with_communication_server` and `run_and_store`.
+- `client::Session::new` takes a `Peer`, the record to persist, and `initiate` takes the
+  function that persists it. `Pairing::peer()` makes the first one.
+- `client::Error::IdentityChanged` is gone; `Store` and `NoCommunicationServer` are new.
+  `is_transient` covers `429`, `5xx` and a refused confirmation; `is_unpaired` is new.
+- `serve` returns `()`. `Limits` with `serve_with` replaces `server::Error`,
+  `HANDSHAKE_TIMEOUT` and `MAX_CONNECTIONS`. `ServerSocket::new` takes the `LiveSession`.
+- `tls::Fingerprint` is `proto::Fingerprint`, compared with `==`.
+  `HmacBinding::from_hex_fingerprint(s)` is `Fingerprint::parse(s)?.binding()`. `TlsClient`
+  has no `binding` or `identity_is_stable`.
+- `TokenStore` is `ClientTokens` and `ServerTokens`. `PairingClient`, `PairingServer`,
+  `SessionInitClient` and `SessionInitServer` have new signatures. `from_entropy` takes an
+  array and cannot fail. `CommunicationToken::lifetime()` is `COMMUNICATION_TOKEN_LIFETIME`.
+  `ConnectError` has `MalformedFingerprint`, `UnknownAttempt` and `Internal`;
+  `PrepareRefused` and `NodeListing` are gone.
+- `Browse` yields `Sighting::Found` and `Sighting::Lost`.
+- `serde_json` 1.0.157 is the minimum, for RUSTSEC-2026-0649, -0650 and -0659.
+
+### Added
+
+- `RmSession::describe` and `RmSession::revoke`; `close_with` on both roles.
+- Rules `S2-MSG-009` (explicit `null`), `S2-STATUS-003`, `S2-PEBC-008`, `S2-PPBC-009` and
+  `S2-PPBC-010`. Every array bound of the schema is checked.
+- `Decoded::nulls` and `Decoded::warnings()`.
+- `Driver::with_write_limit`; writes and dials have deadlines.
+- `LanCa`, `Peer`, `Endpoint::{adopt, save_peer, live_sessions}` and `tls::server_config`. A CEM
+  can pair as the client and be the communication server.
+- A cap on connections from one address, and deadlines for idle connections, requests and
+  writes.
+- Example `battery_service`: a Resource Manager with its own work and reconnection.
+- `SECURITY.md`.
+
+### Fixed
+
+- **Security: a server's pairing challenge could be answered by another node or process with the
+  same token**, which let a client without the token complete a pairing. Such a challenge is
+  refused (erratum E33).
+- **Security: during a LAN pairing, a later request could reach a server with another
+  certificate** before the change was noticed. The first handshake now fixes the certificate.
+- A new access token was confirmed before the application had stored it, so a crash in between
+  lost the pairing.
+- An unpair between the token check and the upgrade left the WebSocket open. An unpaired
+  connection that was only written to stayed open too.
+- A repeated `finalizePairing` or connection-details request was refused and failed the pairing.
+- An unknown protocol or hash function in a peer's list refused the whole request.
+- `Browse` never reported an endpoint that had gone, and mangled names with dots.
+- A message of legal size could keep the validator busy for minutes. It now takes no longer
+  than a good message of that size, and a `Report` holds at most 64 violations.
+- A message refused with `TEMPORARY_ERROR` and sent again was dropped as a duplicate.
+- A refused description, constraint or instruction stayed in force on the sender's side.
+- A late acknowledgement of `SelectControlType` left the session without a control type.
+- `Stats::ack_timeouts` stayed at zero.
+- `Driver::step` could lose or repeat a frame when dropped, and a peer that stopped reading
+  blocked it for ever. A clock that was set could end a connection as idle.
+- A scheduled description, instruction or timeout that was due ran after the next message
+  instead of before it.
+- State of one control type survived the selection of another.
+- An instruction was judged by the timers and constraints of the moment it arrived rather
+  than of the moment it executes.
+- A refusal names the message even when its `message_type` is wrong or a key is repeated.
+- `s2-kit validate` reads the good lines of a file with a broken one.
+
 ## [0.8.0] — 2026-11-30
 
 Breaking. A Resource Manager that keeps the schedule, and refusals that name what they
@@ -408,7 +542,8 @@ First release. Implements **S2 JSON v1.0.0** and **S2 Connect 1.0.0**.
   own published examples. The fixtures are kept verbatim and the findings asserted by
   name.
 
-[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/hupe1980/s2-kit/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/hupe1980/s2-kit/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/s2-kit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/s2-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/s2-kit/compare/v0.5.0...v0.6.0

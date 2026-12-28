@@ -7,13 +7,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 use s2_kit::codec::{self, DecodeOptions};
 use s2_kit::message::Message;
-use s2_kit::session::{RmConfig, RmSession};
 use s2_kit::testing;
 use s2_kit::types::Timestamp;
+use s2_kit::types::common::ControlType;
 use s2_kit::validate::{Context, Validate};
 
 /// A small message: the one a battery sends constantly.
@@ -25,6 +25,7 @@ fn big() -> String {
     codec::encode(&Message::from(testing::battery_system(
         Timestamp::UNIX_EPOCH,
     )))
+    .unwrap()
 }
 
 fn decoding(c: &mut Criterion) {
@@ -61,10 +62,10 @@ fn encoding(c: &mut Criterion) {
     let large = codec::decode(&big()).unwrap();
     let mut group = c.benchmark_group("encode");
     group.bench_function("small", |b| {
-        b.iter(|| codec::encode(std::hint::black_box(&small)));
+        b.iter(|| codec::encode(std::hint::black_box(&small)).unwrap());
     });
     group.bench_function("large", |b| {
-        b.iter(|| codec::encode(std::hint::black_box(&large)));
+        b.iter(|| codec::encode(std::hint::black_box(&large)).unwrap());
     });
     group.finish();
 }
@@ -86,22 +87,28 @@ fn validating(c: &mut Criterion) {
 fn sessions(c: &mut Criterion) {
     let mut group = c.benchmark_group("session");
 
-    // The whole path a real message takes: bytes in, validated, registered, answered.
+    // The whole path a real message takes: bytes in, validated, registered, answered, in
+    // a manager that has been running for a while. More identifiers than a session
+    // remembers, so none is a repeated delivery.
+    let statuses: Vec<String> = (0..1024)
+        .map(|i| STATUS.replace("b6f3b0d6", &format!("{i:08x}")))
+        .collect();
     group.bench_function("handle_text/status", |b| {
-        b.iter_batched(
-            || {
-                let mut rm = RmSession::new(RmConfig::default(), testing::battery_details());
-                rm.open(Timestamp::UNIX_EPOCH);
-                // Drain the handshake so we measure the steady state, not the opening.
-                while rm.poll_transmit().is_some() {}
-                rm
-            },
-            |mut rm| {
-                let _ = rm.handle_text(std::hint::black_box(STATUS), Timestamp::UNIX_EPOCH);
-                while rm.poll_transmit().is_some() {}
-            },
-            BatchSize::SmallInput,
-        );
+        let mut c = testing::Conversation::battery();
+        c.open();
+        let frbc = ControlType::FillRateBasedControl;
+        c.cem.select_control_type(frbc, c.now).unwrap();
+        c.pump();
+        c.rm.send(testing::battery_system(c.now), c.now).unwrap();
+        c.pump();
+        c.assert_no_refusals();
+        let mut next = statuses.iter().cycle();
+        b.iter(|| {
+            let inbound = c.cem.handle_text(next.next().unwrap(), c.now);
+            assert!(inbound.accepted());
+            while c.cem.poll_transmit().is_some() {}
+            while c.cem.poll_event().is_some() {}
+        });
     });
 
     // A full handshake, which is what a fleet manager pays per reconnecting device.

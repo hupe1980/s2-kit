@@ -2,17 +2,11 @@
 //!
 //! # Two phases, so that every failure can still be answered
 //!
-//! S2 requires a `ReceptionStatus` for every message received, and the status has to
-//! name the message it is about. That is awkward for a message that failed to parse: the
-//! `subject_message_id` has to come from somewhere.
-//!
-//! So decoding happens in two phases. First a [`Peek`] pulls out `message_type`,
-//! `message_id` and `subject_message_id`, ignoring everything else and tolerating almost
-//! any malformation. Then the typed decode runs, refusing unknown properties. Whatever
-//! goes wrong, the error carries what the peek learned, and
-//! [`DecodeError::reception_status`] turns it into exactly the status the standard
-//! prescribes — `INVALID_DATA` for "not understood", `INVALID_MESSAGE` for "not
-//! according to schema" — naming the right message, or the nil identifier when there was
+//! S2 requires a `ReceptionStatus` that names the message it is about, even for a message
+//! that failed to parse. So a [`Peek`] reads `message_type`, `message_id` and
+//! `subject_message_id` first, and every error carries what it found.
+//! [`DecodeError::reception_status`] turns that into `INVALID_DATA` ("not understood") or
+//! `INVALID_MESSAGE` ("not according to schema"), with the nil identifier when there was
 //! nothing to name.
 //!
 //! ```
@@ -29,17 +23,27 @@
 //! `maxItems` does not bound a message meaningfully: a schema-legal
 //! `PPBC.PowerProfileDefinition` may hold a thousand containers of 288 sequences of 288
 //! elements. [`DecodeOptions::max_bytes`] is checked *before* the parser runs.
+//!
+//! # Where this is more lenient than the schema
+//!
+//! An explicit `null` on an optional property is read as absent and listed in
+//! [`Decoded::nulls`], and a nested object may be written as an array of its values in
+//! schema order. Neither can be misread, and re-encoding writes both canonically.
 
-use alloc::borrow::ToOwned;
-use alloc::format;
+use alloc::borrow::{Cow, ToOwned};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
 
+use crate::message::skip_tag::KeySeed;
 use crate::message::{Message, MessageKind};
+use crate::schema::Path;
 use crate::types::common::{ReceptionStatus, ReceptionStatusValues};
 use crate::types::{Id, WireProfile};
+use crate::validate::{Report, rules};
 
 /// How much malformation a decoder tolerates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,23 +128,108 @@ impl Peek {
     /// and what `[s2-json #21]` is open about.
     #[must_use]
     pub fn subject(&self) -> Id {
-        self.message_id
-            .or(self.subject_message_id)
-            .unwrap_or(Id::NIL)
+        self.usable_id().unwrap_or(Id::NIL)
+    }
+
+    /// The message's own identifier. Only a `ReceptionStatus` has none and is named by its
+    /// subject; in any other message that property names something else.
+    fn usable_id(&self) -> Option<Id> {
+        match self.kind {
+            Some(MessageKind::ReceptionStatus) => self.message_id.or(self.subject_message_id),
+            _ => self.message_id,
+        }
     }
 }
 
-#[derive(Deserialize)]
+/// The first usable value of each property, whatever else the object holds: a message with
+/// a wrong type or a repeated key is refused, but the refusal should still name it.
+#[derive(Default)]
 struct RawPeek<'a> {
-    // `Cow`, not `&str`: a peer may write `"FRBC\u002EStorageStatus"`, and a borrowed
-    // `&str` cannot hold a string that needed unescaping — serde refuses it, turning a
-    // good message into `INVALID_DATA` naming nothing. Unescaped messages still borrow.
-    #[serde(borrow, default)]
-    message_type: Option<alloc::borrow::Cow<'a, str>>,
-    #[serde(default)]
-    message_id: Option<String>,
-    #[serde(default)]
-    subject_message_id: Option<String>,
+    message_type: Option<Cow<'a, str>>,
+    message_id: Option<Id>,
+    subject_message_id: Option<Id>,
+}
+
+impl<'de> Deserialize<'de> for RawPeek<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = RawPeek<'de>;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawPeek<'de>, A::Error> {
+                let mut found = RawPeek::default();
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    let id = |text: Text<'de>| text.0.and_then(|s| Id::parse(&s).ok());
+                    match key.as_str() {
+                        "message_type" => {
+                            let text = map.next_value::<Text<'de>>()?.0;
+                            found.message_type = found.message_type.or(text);
+                        }
+                        "message_id" => {
+                            let id = id(map.next_value()?);
+                            found.message_id = found.message_id.or(id);
+                        }
+                        "subject_message_id" => {
+                            let id = id(map.next_value()?);
+                            found.subject_message_id = found.subject_message_id.or(id);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(found)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+/// A string, or `None` for a value of any other type.
+struct Text<'a>(Option<Cow<'a, str>>);
+
+impl<'de> Deserialize<'de> for Text<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnyValue;
+        impl<'de> Visitor<'de> for AnyValue {
+            type Value = Text<'de>;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Text<'de>, E> {
+                Ok(Text(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Text<'de>, E> {
+                Ok(Text(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Text<'de>, E> {
+                Ok(Text(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Text<'de>, E> {
+                Ok(Text(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Text<'de>, E> {
+                Ok(Text(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Text<'de>, E> {
+                Ok(Text(None))
+            }
+            fn visit_unit<E>(self) -> Result<Text<'de>, E> {
+                Ok(Text(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Text<'de>, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Text(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Text<'de>, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Text(None))
+            }
+        }
+        deserializer.deserialize_any(AnyValue)
+    }
 }
 
 /// Why a message could not be decoded.
@@ -231,16 +320,9 @@ impl DecodeError {
     /// `INVALID_MESSAGE` is "Message was not according to schema".
     #[must_use]
     pub fn status_value(&self) -> ReceptionStatusValues {
-        match self {
-            // Not understood at all.
-            DecodeError::TooLarge { .. } | DecodeError::NotJson { .. } => {
-                ReceptionStatusValues::InvalidData
-            }
-            DecodeError::NoMessageType { peek } if peek.message_id.is_none() => {
-                ReceptionStatusValues::InvalidData
-            }
-            // Understood enough to answer, but not according to schema.
-            _ => ReceptionStatusValues::InvalidMessage,
+        match self.peek().and_then(Peek::usable_id) {
+            Some(_) => ReceptionStatusValues::InvalidMessage,
+            None => ReceptionStatusValues::InvalidData,
         }
     }
 
@@ -260,10 +342,36 @@ impl DecodeError {
 pub struct Decoded {
     /// The message.
     pub message: Message,
-    /// Properties the schema does not define, removed in [`Strictness::Lenient`].
-    ///
-    /// Always empty in strict mode, where an unknown property is an error instead.
+    /// JSON pointers to the properties the schema does not define, removed in
+    /// [`Strictness::Lenient`]. Empty in strict mode, where they are an error.
     pub pruned: Vec<String>,
+    /// JSON pointers to optional properties that were `null` rather than absent, up to
+    /// [`Report::MAX_VIOLATIONS`] of them.
+    pub nulls: Vec<String>,
+}
+
+impl Decoded {
+    /// What decoding let pass, as warnings: `S2-MSG-005` for each pruned property and
+    /// `S2-MSG-009` for each `null`.
+    #[must_use]
+    pub fn warnings(&self) -> Report {
+        let mut out = Report::new();
+        for path in &self.pruned {
+            out.push(
+                rules::UNKNOWN_PROPERTY,
+                path,
+                "the schema defines no such property, so it was removed",
+            );
+        }
+        for path in &self.nulls {
+            out.push(
+                rules::EXPLICIT_NULL,
+                path,
+                "the schema allows no null here; leave the property out",
+            );
+        }
+        out
+    }
 }
 
 /// Decode one S2 message, strictly, against S2 JSON v1.0.0.
@@ -280,8 +388,22 @@ pub fn decode_with(text: &str, options: &DecodeOptions) -> Result<Decoded, Decod
         });
     }
 
-    let peek = peek(text)?;
+    // Nearly every message is a good one with its `message_type` first, and then a single
+    // pass is enough. Whatever is wrong is found again, and named, by the full path.
+    if options.strictness == Strictness::Strict
+        && let Some(kind) = leading_kind(text)
+        && kind.exists_in(options.profile)
+        && let Ok(message) = Message::decode_as(kind, text)
+        && profile_mismatch(&message, options.profile).is_none()
+    {
+        return Ok(Decoded {
+            message,
+            pruned: Vec::new(),
+            nulls: nulls(text),
+        });
+    }
 
+    let peek = peek(text)?;
     let Some(message_type) = peek.message_type.clone() else {
         return Err(DecodeError::NoMessageType { peek });
     };
@@ -296,41 +418,83 @@ pub fn decode_with(text: &str, options: &DecodeOptions) -> Result<Decoded, Decod
         });
     }
 
-    let (message, pruned) = match options.strictness {
-        Strictness::Strict => {
-            let message = Message::decode_as(kind, text).map_err(|e| DecodeError::Schema {
-                kind,
-                reason: e.to_string(),
-                peek: peek.clone(),
-            })?;
-            (message, Vec::new())
-        }
+    // The peek read the whole text, so what fails from here on is JSON.
+    let schema = |e: serde_json::Error| DecodeError::Schema {
+        kind,
+        reason: e.to_string(),
+        peek: peek.clone(),
+    };
+    let mut pruned = Vec::new();
+    let (message, nulls) = match options.strictness {
+        Strictness::Strict => (Message::decode_as(kind, text).map_err(schema)?, nulls(text)),
         Strictness::Lenient => {
-            let mut value = serde_json::from_str::<serde_json::Value>(text).map_err(|e| {
-                DecodeError::NotJson {
-                    reason: e.to_string(),
-                }
-            })?;
-            let mut pruned = Vec::new();
-            // Against the *negotiated* profile: the property table is v1.0.0's, and
-            // `DDBC.SystemDescription.present_demand_rate` is required in `0.0.2-beta`
-            // and absent from v1.0.0. Pruning against the wrong one removes a required
-            // field and then refuses the message for missing it.
+            let mut value = serde_json::from_str::<Value>(text).map_err(schema)?;
             crate::schema::prune_unknown(&mut value, kind.as_str(), options.profile, &mut pruned);
             if let Some(object) = value.as_object_mut() {
                 object.remove("message_type");
             }
-            let message = Message::from_payload(kind, value).map_err(|e| DecodeError::Schema {
-                kind,
-                reason: e.to_string(),
-                peek: peek.clone(),
-            })?;
-            (message, pruned)
+            let nulls = null_paths(&value);
+            (Message::from_payload(kind, value).map_err(schema)?, nulls)
         }
     };
 
-    check_profile(&message, options.profile, &peek)?;
-    Ok(Decoded { message, pruned })
+    if let Some(reason) = profile_mismatch(&message, options.profile) {
+        return Err(DecodeError::ProfileMismatch {
+            kind,
+            profile: options.profile,
+            reason: reason.to_owned(),
+            peek,
+        });
+    }
+    Ok(Decoded {
+        message,
+        pruned,
+        nulls,
+    })
+}
+
+/// The kind of a message whose first property is its `message_type`, with no escapes.
+fn leading_kind(text: &str) -> Option<MessageKind> {
+    let rest = text.trim_ascii_start().strip_prefix('{')?;
+    let rest = rest.trim_ascii_start().strip_prefix("\"message_type\"")?;
+    let rest = rest.trim_ascii_start().strip_prefix(':')?;
+    let rest = rest.trim_ascii_start().strip_prefix('"')?;
+    MessageKind::from_wire(rest.split_once('"')?.0)
+}
+
+/// The nulls in a text that decoded. Looked for only when the word occurs at all, so a
+/// clean message pays for one scan.
+fn nulls(text: &str) -> Vec<String> {
+    if !text.contains("null") {
+        return Vec::new();
+    }
+    serde_json::from_str(text).map_or_else(|_| Vec::new(), |value| null_paths(&value))
+}
+
+/// JSON pointers to every `null` in `value`, up to as many as a report can hold.
+fn null_paths(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, path: Path<'_>, out: &mut Vec<String>) {
+        if out.len() >= Report::MAX_VIOLATIONS {
+            return;
+        }
+        match value {
+            Value::Null => out.push(path.to_string()),
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    walk(item, path.index(i), out);
+                }
+            }
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    walk(field, path.child(name), out);
+                }
+            }
+            Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, Path::Root, &mut out);
+    out
 }
 
 /// Read the three fields a reception status needs, tolerating everything else.
@@ -340,76 +504,65 @@ pub fn peek(text: &str) -> Result<Peek, DecodeError> {
     })?;
     Ok(Peek {
         kind: raw.message_type.as_deref().and_then(MessageKind::from_wire),
-        message_type: raw.message_type.map(alloc::borrow::Cow::into_owned),
-        // An identifier that does not match the pattern is no identifier: a reception
-        // status carrying it would be unparseable in its turn.
-        message_id: raw.message_id.as_deref().and_then(|s| Id::parse(s).ok()),
-        subject_message_id: raw
-            .subject_message_id
-            .as_deref()
-            .and_then(|s| Id::parse(s).ok()),
+        message_type: raw.message_type.map(Cow::into_owned),
+        message_id: raw.message_id,
+        subject_message_id: raw.subject_message_id,
     })
 }
 
-/// The one place the two wire profiles differ.
-fn check_profile(message: &Message, profile: WireProfile, peek: &Peek) -> Result<(), DecodeError> {
-    if let Message::DdbcSystemDescription(d) = message {
-        let needs = profile.ddbc_system_description_carries_demand_rate();
-        match (needs, d.present_demand_rate.is_some()) {
-            (true, false) => {
-                return Err(DecodeError::ProfileMismatch {
-                    kind: MessageKind::DdbcSystemDescription,
-                    profile,
-                    reason: "present_demand_rate is required in v0.0.2-beta".to_owned(),
-                    peek: peek.clone(),
-                });
-            }
-            (false, true) => {
-                return Err(DecodeError::ProfileMismatch {
-                    kind: MessageKind::DdbcSystemDescription,
-                    profile,
-                    reason: "present_demand_rate was removed in v1.0.0; \
-                             send DDBC.PresentDemandStatus instead"
-                        .to_owned(),
-                    peek: peek.clone(),
-                });
-            }
-            _ => {}
+/// What is wrong with the message in this profile: the one place the two differ.
+fn profile_mismatch(message: &Message, profile: WireProfile) -> Option<&'static str> {
+    let Message::DdbcSystemDescription(d) = message else {
+        return None;
+    };
+    let required = profile.ddbc_system_description_carries_demand_rate();
+    match (required, d.present_demand_rate.is_some()) {
+        (true, false) => Some("present_demand_rate is required in v0.0.2-beta"),
+        (false, true) => {
+            Some("present_demand_rate was removed in v1.0.0; send DDBC.PresentDemandStatus instead")
         }
+        _ => None,
     }
-    Ok(())
+}
+
+/// Why a message could not be encoded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// A NaN or an infinity, which JSON cannot carry.
+    #[error("the number at {path} is not finite, and JSON cannot carry it")]
+    NonFinite {
+        /// A JSON pointer to it.
+        path: String,
+    },
+    /// A value with no wire form, such as an instant outside the years 0 to 9999.
+    #[error("{reason}")]
+    Unrepresentable {
+        /// What the serializer said.
+        reason: String,
+    },
 }
 
 /// Encode one S2 message.
 ///
-/// The output is canonical: properties in schema order, absent optionals omitted rather
-/// than written as `null`, timestamps in UTC with the fewest fractional digits that lose
-/// nothing. Re-encoding a message a proxy did not change is a no-op.
-///
-/// # Panics
-///
-/// Never, for any `Message` this crate can construct: the model contains no map with
-/// non-string keys and no type whose `Serialize` can fail. A non-finite `f64` would be
-/// the one way to reach a failure, and the builders and validator refuse those.
-#[must_use]
-pub fn encode(message: &Message) -> String {
-    serde_json::to_string(message).unwrap_or_else(|e| {
-        // Unreachable for a well-formed Message; returning a diagnostic beats panicking
-        // in a driver that is trying to answer a peer.
-        format!(r#"{{"message_type":"ReceptionStatus","subject_message_id":"00000000-0000-0000-0000-000000000000","status":"PERMANENT_ERROR","diagnostic_label":"s2-kit could not encode a message: {e}"}}"#)
-    })
-}
-
-/// Encode one S2 message with indentation, for logs and fixtures.
-#[must_use]
-pub fn encode_pretty(message: &Message) -> String {
-    serde_json::to_string_pretty(message).unwrap_or_else(|_| encode(message))
+/// The output is canonical: properties in schema order, absent optionals omitted,
+/// timestamps in UTC with as few fractional digits as lose nothing.
+pub fn encode(message: &Message) -> Result<String, EncodeError> {
+    let text = serde_json::to_string(message).map_err(|e| EncodeError::Unrepresentable {
+        reason: e.to_string(),
+    })?;
+    // serde_json writes a number JSON cannot carry as `null`, and nothing else here is
+    // ever null.
+    match nulls(&text).into_iter().next() {
+        Some(path) => Err(EncodeError::NonFinite { path }),
+        None => Ok(text),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Timestamp, frbc};
+    use crate::types::Timestamp;
 
     const STORAGE_STATUS: &str =
         r#"{"message_type":"FRBC.StorageStatus","message_id":"m1","present_fill_level":52.0}"#;
@@ -424,7 +577,7 @@ mod tests {
     #[test]
     fn encoding_is_canonical_and_round_trips() {
         let m = decode(STORAGE_STATUS).unwrap();
-        assert_eq!(encode(&m), STORAGE_STATUS);
+        assert_eq!(encode(&m).unwrap(), STORAGE_STATUS);
     }
 
     #[test]
@@ -489,7 +642,7 @@ mod tests {
         let message = decode(escaped).unwrap();
         assert_eq!(message.kind(), MessageKind::FrbcStorageStatus);
         // And it re-encodes canonically, which is the unescaped spelling.
-        assert_eq!(encode(&message), STORAGE_STATUS);
+        assert_eq!(encode(&message).unwrap(), STORAGE_STATUS);
     }
 
     #[test]
@@ -603,21 +756,46 @@ mod tests {
     }
 
     #[test]
-    fn pretty_encoding_still_parses() {
-        let m = Message::from(frbc::StorageStatus {
-            message_id: Id::new_const("m1"),
-            present_fill_level: 52.0,
-        });
-        let pretty = encode_pretty(&m);
-        assert!(pretty.contains('\n'));
-        assert_eq!(decode(&pretty).unwrap(), m);
-    }
-
-    #[test]
     fn timestamps_survive_a_round_trip_unchanged() {
         let text = r#"{"message_type":"PowerMeasurement","message_id":"m1","measurement_timestamp":"2019-08-24T14:15:22Z","values":[{"commodity_quantity":"ELECTRIC.POWER.L1","value":510.6}]}"#;
         let m = decode(text).unwrap();
-        assert_eq!(encode(&m), text);
+        assert_eq!(encode(&m).unwrap(), text);
         let _ = Timestamp::UNIX_EPOCH;
+    }
+
+    #[test]
+    fn what_json_cannot_carry_is_an_error_and_not_a_null() {
+        let m: Message = crate::types::frbc::StorageStatus {
+            message_id: Id::new_const("m1"),
+            present_fill_level: f64::NAN,
+        }
+        .into();
+        let error = encode(&m).unwrap_err();
+        assert!(error.to_string().contains("/present_fill_level"), "{error}");
+    }
+
+    #[test]
+    fn a_label_that_looks_like_a_null_is_a_label() {
+        let text = r#"{"message_type":"SessionRequest","message_id":"m1","request":"TERMINATE","diagnostic_label":"x:null"}"#;
+        assert_eq!(encode(&decode(text).unwrap()).unwrap(), text);
+    }
+
+    #[test]
+    fn an_explicit_null_is_read_as_absent_and_reported() {
+        let text = r#"{"message_type":"FRBC.ActuatorStatus","message_id":"m1","actuator_id":"a1","active_operation_mode_id":"om1","operation_mode_factor":0.5,"previous_operation_mode_id":null}"#;
+        for options in [DecodeOptions::default(), DecodeOptions::default().lenient()] {
+            let decoded = decode_with(text, &options).unwrap();
+            assert_eq!(decoded.nulls, ["/previous_operation_mode_id"]);
+            let report = decoded.warnings();
+            assert!(report.contains(rules::EXPLICIT_NULL) && !report.has_errors());
+        }
+        // On a required property it is a wrong type, as before.
+        assert!(decode(&STORAGE_STATUS.replace("52.0", "null")).is_err());
+        assert!(
+            decode_with(STORAGE_STATUS, &DecodeOptions::default())
+                .unwrap()
+                .nulls
+                .is_empty()
+        );
     }
 }

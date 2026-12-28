@@ -29,9 +29,7 @@ pub mod explain;
 
 use alloc::vec::Vec;
 
-use crate::types::common::{
-    CommodityQuantity, NumberRange, PowerRange, PowerValue, Timer, Transition,
-};
+use crate::types::common::{CommodityQuantity, PowerRange, PowerValue, Timer, Transition};
 use crate::types::{Duration, Id, Timestamp, ddbc, frbc, ombc, pebc, ppbc};
 use crate::validate::TimerState;
 
@@ -122,12 +120,14 @@ pub enum ResolveError {
     /// No element of the operation mode covers the present fill level.
     #[error("no element of this operation mode covers a fill level of {0}")]
     FillLevelNotCovered(f64),
-    /// No system description for this control type has been seen on this session.
+    /// The instruction names power constraints that are not published.
+    #[error("{0} names no published PEBC.PowerConstraints")]
+    UnknownConstraints(Id),
+    /// Nothing this instruction refers to has been described on this session.
     ///
-    /// Not a defect in the instruction: an instruction that arrives before the
-    /// description it refers to cannot be read, and saying so is different from saying
-    /// the instruction is wrong.
-    #[error("no system description for this control type has been seen")]
+    /// Not a defect in the instruction: one that arrives before the description it
+    /// refers to cannot be read, and saying so is different from saying it is wrong.
+    #[error("nothing has been described for this control type")]
     NotDescribed,
 }
 
@@ -155,51 +155,67 @@ pub fn factor_for_power(
         .and_then(|r| r.range().factor_of(power))
 }
 
-/// Which timers block a move from `from` to `to`, given what is known about them.
-///
-/// A timer nobody has reported on does **not** block: `S2J messages/*.TimerStatus`
-/// says an unstarted timer carries "an arbitrary DateTimeStamp in the past", so silence
-/// tells us nothing, and refusing on silence would stall a session on a timer that was
-/// never started.
-/// `actuator` scopes the lookup: timer identifiers are unique only within the actuator
-/// description that declares them, so `Id::NIL` is OMBC's stand-in for "the system
-/// description itself".
-#[must_use]
-pub fn blocking_timers(
-    transitions: &[Transition],
-    from: &Id,
-    to: &Id,
-    actuator: &Id,
-    known: &[TimerState],
-    now: Timestamp,
-) -> Vec<Id> {
-    transitions
-        .iter()
-        .find(|t| t.from == *from && t.to == *to)
-        .map(|t| {
-            t.blocking_timers
-                .iter()
-                .filter(|id| {
-                    known.iter().any(|state| {
-                        state.actuator == *actuator
-                            && state.timer == **id
-                            && state.finished_at > now
-                    })
-                })
-                .copied()
-                .collect()
-        })
-        .unwrap_or_default()
+/// The described way from one operation mode to another, and what stands in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionResolution<'a> {
+    /// The transition.
+    pub transition: &'a Transition,
+    /// Its blocking timers that are still running.
+    pub blocked_by: Vec<Id>,
+    /// Whether it is for abnormal conditions only and the instruction did not say there
+    /// is one.
+    pub abnormal_only_misuse: bool,
 }
 
-/// How long a transition takes to take effect. Absent means negligible.
+impl TransitionResolution<'_> {
+    /// How long the move takes to take effect. Absent means negligible.
+    #[must_use]
+    pub fn duration(&self) -> Duration {
+        self.transition.transition_duration.unwrap_or_default()
+    }
+}
+
+/// How an actuator gets from operation mode `from` to `to` at the instant `at`.
+///
+/// A description may offer several transitions between the same two modes, a normal one
+/// and a quicker one for abnormal conditions, say. The one that can be used is chosen,
+/// whatever their order; when none can, the answer says what is in the way. `None` when
+/// no transition is described at all.
+///
+/// `actuator` scopes the timers: their identifiers are unique only within the actuator
+/// description that declares them, and `Id::NIL` stands in for OMBC's system description.
+/// A timer nobody has reported on does **not** block: `S2J messages/*.TimerStatus` says an
+/// unstarted timer carries "an arbitrary DateTimeStamp in the past", so silence says
+/// nothing.
 #[must_use]
-pub fn transition_duration(transitions: &[Transition], from: &Id, to: &Id) -> Duration {
+pub fn resolve_transition<'a>(
+    transitions: &'a [Transition],
+    (from, to): (Id, Id),
+    abnormal_condition: bool,
+    actuator: Id,
+    timers: &[TimerState],
+    at: Timestamp,
+) -> Option<TransitionResolution<'a>> {
+    let mut running: Vec<Id> = timers
+        .iter()
+        .filter(|t| t.actuator == actuator && t.finished_at > at)
+        .map(|t| t.timer)
+        .collect();
+    running.sort_unstable();
     transitions
         .iter()
-        .find(|t| t.from == *from && t.to == *to)
-        .and_then(|t| t.transition_duration)
-        .unwrap_or(Duration::ZERO)
+        .filter(|t| t.from == from && t.to == to)
+        .map(|transition| TransitionResolution {
+            transition,
+            blocked_by: transition
+                .blocking_timers
+                .iter()
+                .filter(|id| running.binary_search(id).is_ok())
+                .copied()
+                .collect(),
+            abnormal_only_misuse: transition.abnormal_condition_only && !abnormal_condition,
+        })
+        .min_by_key(|r| (r.abnormal_only_misuse, !r.blocked_by.is_empty()))
 }
 
 /// The timer with this identifier, for a diagnostic.
@@ -237,9 +253,9 @@ pub struct FrbcResolution<'a> {
 
 /// Read an `FRBC.Instruction` against the description that was sent.
 ///
-/// `fill_level` selects which element of the operation mode applies; without it the
-/// power is still resolved from the first element, because every element of a mode
-/// covers the same commodity quantities, but `fill_rate` is left unanswered.
+/// `fill_level` selects which element of the operation mode applies. Without it, power and
+/// fill rate are answered only for a mode with a single element: with several, any number
+/// would be a guess about where the store is.
 pub fn resolve_frbc<'a>(
     system: &'a frbc::SystemDescription,
     instruction: &frbc::Instruction,
@@ -259,7 +275,10 @@ pub fn resolve_frbc<'a>(
             mode.element_at(level)
                 .ok_or(ResolveError::FillLevelNotCovered(level))?,
         ),
-        None => mode.elements.first(),
+        None => match mode.elements.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        },
     };
 
     let power = element.map(|e| interpolate(&e.power_ranges, factor.get()));
@@ -276,13 +295,14 @@ pub fn resolve_frbc<'a>(
 
 /// Where the fill level ends up after `duration` in one operation mode.
 ///
-/// Integrates the mode's fill rate, the storage's leakage and the user's expected usage
-/// over one step, using the element that applies at each moment. Leakage and usage are
+/// One forward step: the fill rate and the leakage that apply **at `from`** are taken to
+/// hold for the whole of `duration`, along with the user's expected usage, and the result
+/// is not limited to the storage's range. Leakage and usage are
 /// *positive when the level falls*, which is the standard's convention and the one thing
 /// about FRBC that is easiest to get backwards.
 ///
-/// Deliberately a simple forward integration: the caller chooses the step, and a CEM
-/// that wants more accuracy calls it with smaller ones.
+/// The caller chooses the step, and one that wants more accuracy, across an element
+/// boundary for instance, takes smaller ones.
 #[must_use]
 pub fn project_fill_level(
     mode: &frbc::OperationMode,
@@ -395,27 +415,6 @@ pub fn resolve_ddbc<'a>(
     })
 }
 
-/// The whole span of demand one actuator can supply, across all of its operation modes.
-///
-/// The union of every mode's `supply_range`, so a CEM driving a hybrid system can ask
-/// "could this actuator meet the demand at all?" before working out which mode does it.
-/// An actuator with no operation modes answers `0..0`.
-#[must_use]
-pub fn supply_range_of(actuator: &ddbc::ActuatorDescription) -> NumberRange {
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for mode in &actuator.operation_modes {
-        let (a, b) = mode.supply_range.ordered();
-        low = low.min(a);
-        high = high.max(b);
-    }
-    if low.is_finite() && high.is_finite() {
-        NumberRange::new(low, high)
-    } else {
-        NumberRange::new(0.0, 0.0)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Power Envelope Based Control
 // ---------------------------------------------------------------------------
@@ -461,21 +460,6 @@ pub fn all_limits_at(
             limits_at(instruction, e.commodity_quantity, at).map(|l| (e.commodity_quantity, l))
         })
         .collect()
-}
-
-/// The average power an energy constraint demands over its window, as a range.
-#[must_use]
-pub fn energy_window(constraint: &pebc::EnergyConstraint) -> Option<(Duration, NumberRange)> {
-    let window = constraint
-        .valid_until
-        .checked_duration_since(constraint.valid_from)?;
-    Some((
-        window,
-        NumberRange::new(
-            constraint.lower_average_power,
-            constraint.upper_average_power,
-        ),
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -773,7 +757,7 @@ pub fn starts_are_feasible(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::common::Commodity;
+    use crate::types::common::{Commodity, NumberRange};
     use alloc::string::ToString;
     use alloc::vec;
 
@@ -949,53 +933,87 @@ mod tests {
         assert!((after - 47.65).abs() < 1e-9, "{after}");
     }
 
-    #[test]
-    fn a_timer_nobody_reported_on_does_not_block() {
-        let transitions = vec![Transition {
-            id: Id::new_const("t1"),
-            from: Id::new_const("om1"),
-            to: Id::new_const("om2"),
-            start_timers: vec![],
-            blocking_timers: vec![Id::new_const("timer0")],
-            transition_costs: None,
-            transition_duration: None,
-            abnormal_condition_only: false,
-        }];
-        let now: Timestamp = "2024-01-01T12:00:00Z".parse().unwrap();
-
-        let actuator = Id::new_const("actuator1");
-        let state = |actuator: Id, at: &str| TimerState {
-            actuator,
-            timer: Id::new_const("timer0"),
-            finished_at: at.parse().unwrap(),
-        };
-        let blocked = |known: &[TimerState]| {
-            blocking_timers(
-                &transitions,
-                &Id::new_const("om1"),
-                &Id::new_const("om2"),
-                &actuator,
-                known,
-                now,
+    fn transition(id: &'static str, blocking: &[&'static str], abnormal: bool) -> Transition {
+        Transition {
+            blocking_timers: blocking.iter().map(|t| Id::new_const(t)).collect(),
+            abnormal_condition_only: abnormal,
+            ..Transition::simple(
+                Id::new_const(id),
+                Id::new_const("om1"),
+                Id::new_const("om2"),
             )
-        };
+        }
+    }
 
-        // Nothing known about the timer: not blocked.
-        assert!(blocked(&[]).is_empty());
+    fn resolve<'a>(
+        transitions: &'a [Transition],
+        abnormal: bool,
+        timers: &[TimerState],
+    ) -> TransitionResolution<'a> {
+        let modes = (Id::new_const("om1"), Id::new_const("om2"));
+        let now = "2024-01-01T12:00:00Z".parse().unwrap();
+        let actuator = Id::new_const("actuator1");
+        resolve_transition(transitions, modes, abnormal, actuator, timers, now).unwrap()
+    }
 
-        // Finished in the past: not blocked.
-        assert!(blocked(&[state(actuator, "2024-01-01T11:00:00Z")]).is_empty());
+    fn timer(actuator: &'static str, finished_at: &str) -> TimerState {
+        TimerState {
+            actuator: Id::new_const(actuator),
+            timer: Id::new_const("timer0"),
+            finished_at: finished_at.parse().unwrap(),
+        }
+    }
 
-        // Finishes later: blocked.
+    #[test]
+    fn only_a_running_timer_of_the_same_actuator_blocks() {
+        let transitions = [transition("t1", &["timer0"], false)];
+        let blocked = |known: &[TimerState]| resolve(&transitions, false, known).blocked_by;
+
+        assert!(blocked(&[]).is_empty(), "nobody reported on it");
+        assert!(blocked(&[timer("actuator1", "2024-01-01T11:00:00Z")]).is_empty());
         assert_eq!(
-            blocked(&[state(actuator, "2024-01-01T13:00:00Z")]),
+            blocked(&[timer("actuator1", "2024-01-01T13:00:00Z")]),
             vec![Id::new_const("timer0")]
         );
+        // `S2J schemas/Timer.id`: unique only within its actuator description.
+        assert!(blocked(&[timer("actuator2", "2024-01-01T13:00:00Z")]).is_empty());
+    }
 
-        // The same timer identifier, running, but on a *different* actuator. Timer ids
-        // are unique only within the actuator description that declares them, so this
-        // must not block: `S2J schemas/Timer.id`.
-        assert!(blocked(&[state(Id::new_const("actuator2"), "2024-01-01T13:00:00Z")]).is_empty());
+    #[test]
+    fn the_transition_that_can_be_used_is_chosen_in_any_order() {
+        let normal = transition("normal", &["timer0"], false);
+        let emergency = transition("emergency", &[], true);
+        let running = [timer("actuator1", "2024-01-01T13:00:00Z")];
+        for transitions in [
+            [normal.clone(), emergency.clone()],
+            [emergency.clone(), normal],
+        ] {
+            let r = resolve(&transitions, false, &[]);
+            assert_eq!(
+                (r.transition.id.as_str(), r.abnormal_only_misuse),
+                ("normal", false)
+            );
+            let r = resolve(&transitions, true, &running);
+            assert_eq!(r.transition.id, "emergency");
+            assert!(r.blocked_by.is_empty() && !r.abnormal_only_misuse);
+        }
+        assert!(resolve(&[emergency], false, &[]).abnormal_only_misuse);
+    }
+
+    #[test]
+    fn an_unknown_fill_level_is_not_guessed() {
+        let mut system = ev_system();
+        let single = resolve_frbc(&system, &charge_at(1.0), None).unwrap();
+        assert!(single.fill_rate.is_some(), "one element applies everywhere");
+
+        let elements = &mut system.actuators[0].operation_modes[1].elements;
+        elements[0].fill_level_range = NumberRange::new(0.0, 80.0);
+        let mut slow = elements[0].clone();
+        slow.fill_level_range = NumberRange::new(80.0, 100.0);
+        elements.push(slow);
+        let several = resolve_frbc(&system, &charge_at(1.0), None).unwrap();
+        assert_eq!(several.fill_rate, None);
+        assert!(several.power.is_empty());
     }
 
     #[test]

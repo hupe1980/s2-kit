@@ -5,17 +5,12 @@
 //! scalar types the whole model rests on — [`Id`], [`Timestamp`], [`Duration`] — are
 //! re-exported here.
 //!
-//! The model is **wire-faithful**, warts included: `DDBC.OperationMode` really does
-//! capitalise its `Id` field, `DDBC.ActuatorDescription` really does spell it
-//! `supported_commodites`, and `ControlType` really does say `NOT_CONTROLABLE`. Each is
-//! carried by a `#[serde(rename)]` so the bytes are right while the Rust identifier is
-//! not also wrong, and each is listed as errata.
+//! The wire's misspellings (`Id`, `supported_commodites`, `NOT_CONTROLABLE`) are kept on the
+//! wire with `#[serde(rename)]` and spelled correctly in Rust (errata E4, E5, E15).
 //!
-//! What the types do **not** do is judge. A factor of 1.3 and a 289-element forecast are
-//! both representable, because a proxy has to be able to carry a message it would refuse
-//! to send, and because `INVALID_CONTENT` is a reception status the standard wants sent —
-//! which requires having decoded the message first. [`crate::validate`] is what judges;
-//! the builders are what refuse.
+//! The types accept what the schema accepts, such as a factor of 1.3: a proxy must carry
+//! what it would refuse to send, and answering `INVALID_CONTENT` requires decoding first.
+//! [`crate::validate`] judges, and the builders refuse.
 
 pub mod common;
 pub mod ddbc;
@@ -123,12 +118,6 @@ impl ProtocolVersion {
             _ => None,
         }
     }
-
-    /// Whether this crate can speak this version.
-    #[must_use]
-    pub fn is_supported(&self) -> bool {
-        self.wire_profile().is_some()
-    }
 }
 
 impl From<&str> for ProtocolVersion {
@@ -229,12 +218,6 @@ impl WireProfile {
     pub const fn ddbc_system_description_carries_demand_rate(self) -> bool {
         matches!(self, Self::V0_0_2Beta)
     }
-
-    /// Every profile this crate speaks, most recent first.
-    #[must_use]
-    pub const fn all() -> &'static [Self] {
-        &[Self::V1_0_0, Self::V0_0_2Beta]
-    }
 }
 
 impl core::fmt::Display for WireProfile {
@@ -262,7 +245,7 @@ mod tests {
         assert!(!ProtocolVersion::V1_0_0.matches(&ProtocolVersion::V0_0_2_BETA));
 
         // And they are exactly what the profiles hand out, without allocating.
-        for profile in WireProfile::all() {
+        for profile in WireProfile::ALL {
             assert_eq!(profile.version().as_str(), profile.version_str());
             assert_eq!(
                 profile.connect_version().as_str(),
@@ -318,9 +301,9 @@ mod tests {
         assert_eq!(WireProfile::V1_0_0.connect_version_str(), "v1.0.0");
         assert_eq!(WireProfile::V0_0_2Beta.version_str(), "0.0.2-beta");
         assert_eq!(WireProfile::V0_0_2Beta.connect_version_str(), "v0.0.2-beta");
-        for profile in WireProfile::all() {
+        for profile in WireProfile::ALL {
             assert!(profile.version().matches(&profile.connect_version()));
-            assert_eq!(profile.connect_version().wire_profile(), Some(*profile));
+            assert_eq!(profile.connect_version().wire_profile(), Some(profile));
         }
     }
 

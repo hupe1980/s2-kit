@@ -2,6 +2,7 @@
 title = "PPBC.PowerSequenceStatus"
 description = "The PPBC.PowerSequenceStatus type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "PPBC.PowerSequenceStatus — S2 data model"
 generated = true
 +++
 

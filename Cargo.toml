@@ -1,23 +1,23 @@
 [package]
 name         = "s2-kit"
-version      = "0.8.0"
+version      = "0.9.0"
 edition      = "2024"
 rust-version = "1.88"
 authors      = ["hupe1980"]
 license      = "MIT OR Apache-2.0"
-description  = "The S2 energy flexibility standard (EN 50491-12-2) in Rust: the S2 JSON data model, a semantic validator, sans-IO Resource Manager and Customer Energy Manager session engines, and S2 Connect"
+description  = "The S2 energy flexibility standard (EN 50491-12-2) in Rust: S2 JSON data model, semantic validator, session engines for Resource Manager and CEM, and S2 Connect"
 repository   = "https://github.com/hupe1980/s2-kit"
 homepage     = "https://hupe1980.github.io/s2-kit"
 documentation = "https://docs.rs/s2-kit"
 readme       = "README.md"
-keywords     = ["s2", "energy", "flexibility", "en50491", "smart-grid"]
-categories   = ["api-bindings", "encoding", "embedded", "network-programming"]
+keywords     = ["s2", "energy-management", "smart-grid", "demand-response", "en50491"]
+categories   = ["api-bindings", "encoding", "embedded", "network-programming", "no-std"]
 # `/site` is the `homepage`, and nothing in the crate reads it. The vendored schemas stay:
 # the tests validate against them.
 exclude      = ["/concepts", "/specs", "/.specify", "/.claude", "/scripts", "/fuzz", "/.github", "/site"]
 
 [features]
-default = ["std", "uuid", "tls-ring"]
+default = ["std", "uuid", "tls-aws-lc-rs"]
 
 # The standard library. Without it the crate is `no_std + alloc`.
 std = ["serde/std", "serde_json/std", "thiserror/std", "bon/std", "uuid?/std", "dep:rand"]
@@ -37,19 +37,19 @@ schemars = ["dep:schemars", "std"]
 connect = ["dep:hmac", "dep:sha2", "dep:subtle", "dep:base64", "dep:zeroize"]
 
 # Async drivers. TLS comes with them — S2 Connect requires `wss` — so `dep:rustls` is
-# activated here and not only by the `connect-*` features: `tls-ring` is `?`-gated and
-# reaches nothing otherwise (D52).
-tokio = ["std", "testing", "connect", "dep:tokio", "tokio-tungstenite/__rustls-tls", "dep:futures-util", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier"]
+# activated here and not only by the `connect-*` features: the provider features are
+# `?`-gated and reach nothing otherwise.
+tokio = ["std", "connect", "dep:tokio", "tokio-tungstenite/__rustls-tls", "dep:futures-util", "dep:rustls", "dep:rustls-platform-verifier"]
 
 # S2 Connect. `rustls` and the platform verifier arrive with `tokio`; these add the HTTPS
 # client and the HTTPS server the two APIs run over.
 connect-client = ["std", "tokio", "dep:reqwest", "dep:url"]
-connect-server = ["std", "tokio", "dep:axum", "dep:tower", "dep:http", "dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:if-addrs"]
+connect-server = ["std", "tokio", "dep:axum", "dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:if-addrs"]
 discovery = ["std", "connect", "dep:mdns-sd"]
 
 # The bundled TLS cryptography. Neither is required: an application that installs its own
-# `rustls` provider needs no provider feature at all. `ring` cross-compiles without cmake;
-# `aws-lc-rs` is rustls's default, FIPS-certifiable and post-quantum (D33).
+# `rustls` provider needs no provider feature at all. `aws-lc-rs` is rustls's default and has
+# the post-quantum key exchange; `ring` is for targets that cannot build aws-lc.
 tls-ring = ["rustls?/ring", "tokio-rustls?/ring", "rcgen?/ring"]
 tls-aws-lc-rs = ["rustls?/aws-lc-rs", "tokio-rustls?/aws-lc-rs", "rcgen?/aws_lc_rs"]
 
@@ -68,7 +68,7 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 # `float_roundtrip` is not a default and this crate needs it: the fast parser does not
 # round-trip an S2 fill rate (D16). Decoding must not depend on `arbitrary_precision`, which
 # another crate may unify in (D61); CI tests both.
-serde_json = { version = "1.0.151", default-features = false, features = ["alloc", "float_roundtrip"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"] }
 thiserror = { version = "2.0.20", default-features = false }
 bon = { version = "3.10.1", default-features = false, features = ["alloc"] }
 
@@ -87,19 +87,16 @@ tokio = { version = "1.53.1", features = ["rt", "time", "macros", "sync", "net"]
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
 
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"], optional = true }
-rustls-pki-types = { version = "1.15.1", optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "charset"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 rustls-platform-verifier = { version = "0.7.0", optional = true }
 url = { version = "2.5.8", optional = true }
 
 axum = { version = "0.8.9", features = ["ws"], optional = true }
-hyper = { version = "1.11.1", features = ["server", "http1", "http2"], optional = true }
-hyper-util = { version = "0.1.20", features = ["server", "server-auto", "tokio"], optional = true }
-tokio-rustls = { version = "0.26.5", default-features = false, features = ["tls12"], optional = true }
+hyper = { version = "1.11.1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1.20", features = ["tokio"], optional = true }
+tokio-rustls = { version = "0.26.5", default-features = false, optional = true }
 tower-service = { version = "0.3.3", optional = true }
-tower = { version = "0.5.3", optional = true }
-http = { version = "1.4.0", optional = true }
 # No default features: `rcgen`'s own `default` pulls `ring` in whichever provider is picked.
 rcgen = { version = "0.14.10", default-features = false, features = ["pem"], optional = true }
 
@@ -119,11 +116,13 @@ clap = { version = "4.6.0", features = ["derive"], optional = true }
 anyhow = { version = "1", optional = true }
 
 [dev-dependencies]
-serde_json = { version = "1.0.151", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 tokio = { version = "1.53.1", features = ["full", "test-util"] }
 jsonschema = "0.56.0"
 schemars = "1.2.2"
 criterion = { version = "0.8.0", features = ["html_reports"] }
+# The router tests call it without a socket.
+tower = { version = "0.5.3", features = ["util"] }
 # `tests/properties.rs`.
 proptest = "1.11.0"
 # `tests/tracing.rs` captures what a subscriber would see.
@@ -143,6 +142,10 @@ required-features = ["testing", "uuid"]
 [[test]]
 name = "tracing"
 required-features = ["tokio", "testing", "tracing"]
+
+[[test]]
+name = "scheduling"
+required-features = ["testing", "uuid"]
 
 [[test]]
 name = "deadlines"
@@ -181,8 +184,7 @@ name = "manifest"
 name = "interop_s2energy"
 required-features = ["testing", "uuid"]
 
-# Every example drives two engines through the in-memory pipe, so every example needs
-# `testing`.
+# Most examples drive two engines through the in-memory pipe, which is `testing`.
 [[example]]
 name = "battery_rm"
 required-features = ["testing"]
@@ -199,6 +201,11 @@ required-features = ["testing"]
 name = "proxy"
 required-features = ["testing"]
 
+# The same device on a real connection.
+[[example]]
+name = "battery_service"
+required-features = ["tokio", "testing"]
+
 [[example]]
 name = "connect_pair"
 required-features = ["connect-client", "connect-server"]
@@ -207,7 +214,7 @@ required-features = ["connect-client", "connect-server"]
 # `cargo xtask interop`, exiting non-zero on a refusal.
 [[example]]
 name = "interop_cem"
-required-features = ["connect-server", "tokio"]
+required-features = ["tokio"]
 
 [[bin]]
 name = "s2-kit"

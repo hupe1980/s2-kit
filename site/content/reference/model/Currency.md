@@ -1,7 +1,8 @@
 +++
 title = "Currency"
-description = "The currency used when this resource gives cost information."
+description = "The currency used when this resource gives cost information. Currency in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "Currency — S2 data model"
 generated = true
 +++
 

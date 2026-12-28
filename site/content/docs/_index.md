@@ -6,6 +6,5 @@ template = "section.html"
 weight = 10
 +++
 
-The guide explains the parts of S2 that are easy to get wrong, and how this crate handles
-them. If you already know the standard, [Getting started](@/docs/getting-started.md) is
-enough to be productive; if you do not, each page opens with the background it needs.
+Start with [Getting started](@/docs/getting-started.md). Each page opens with the background
+on S2 that it needs.

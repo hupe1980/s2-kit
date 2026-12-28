@@ -2,6 +2,7 @@
 title = "OMBC.Status"
 description = "The OMBC.Status type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "OMBC.Status — S2 data model"
 generated = true
 +++
 

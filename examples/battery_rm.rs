@@ -3,9 +3,8 @@
 //! This is the loop every FRBC Resource Manager writes: describe the abstract device
 //! once, report the storage and actuator state as it changes, and act on the
 //! instructions that come back. It runs against an in-memory Customer Energy Manager so
-//! that `cargo run --example battery_rm` works with no network, no broker and no peer —
-//! swap [`Conversation`] for [`s2_kit::io::Driver`] and a WebSocket and the Resource
-//! Manager code below is unchanged.
+//! that `cargo run --example battery_rm` works with no network, no broker and no peer.
+//! `battery_service` is the same device on a real connection.
 //!
 //! ```text
 //! cargo run --features testing --example battery_rm

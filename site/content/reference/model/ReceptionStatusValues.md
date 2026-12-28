@@ -1,7 +1,8 @@
 +++
 title = "ReceptionStatusValues"
-description = "Describes the reception status of a message."
+description = "Describes the reception status of a message. ReceptionStatusValues in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "ReceptionStatusValues — S2 data model"
 generated = true
 +++
 

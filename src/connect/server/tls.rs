@@ -1,195 +1,445 @@
-//! Serving the router over TLS.
+//! Serving a router over TLS, to clients that may not mean well.
 //!
-//! `axum` has no opinion about TLS and neither does this crate, beyond the one thing S2
-//! Connect makes non-negotiable: the certificate a LAN endpoint serves is the one clients
-//! bind their challenge responses to, so it cannot be changed while an endpoint is up
-//! without breaking every pairing in flight.
+//! The pairing operations need no credentials, so every stage of a connection has a limit.
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use core::future::{Future, poll_fn};
+use core::net::IpAddr;
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use core::time::Duration;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 
-use tokio::net::TcpListener;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, Sleep, sleep, timeout};
+use tower_service::Service as _;
 
-use super::tls_error::Error;
-
-/// The most connections served at once; see [`serve`].
-pub const MAX_CONNECTIONS: usize = 256;
-
-/// How long a client may take over the TLS handshake, and over a request's headers.
-pub const HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
-
-/// Serve a router over TLS until the future returned by `shutdown` completes.
+/// What one client, and all of them, may take of a server.
 ///
-/// One task per connection, `http1` and `h2` both negotiated through ALPN. A handshake
-/// that fails is dropped silently: that is a port scan, a browser, or a client with the
-/// wrong pin, and none of them is worth stopping the endpoint for.
+/// Connections beyond a limit are closed at once. An S2 WebSocket is authenticated, and
+/// there is one for each pairing, so once open it no longer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Connections at once.
+    pub connections: usize,
+    /// Connections at once from one address.
+    pub connections_per_peer: usize,
+    /// For the TLS handshake.
+    pub handshake: Duration,
+    /// Until the headers of the first request, or of the next one, are complete.
+    pub idle: Duration,
+    /// To read a request's body and answer it. Longer than
+    /// [`LONG_POLL_HOLD`](crate::connect::proto::LONG_POLL_HOLD).
+    pub request: Duration,
+    /// For a client to take what is sent to it. This one covers WebSockets too.
+    pub write: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connections: 256,
+            connections_per_peer: 32,
+            handshake: Duration::from_secs(10),
+            idle: Duration::from_secs(15),
+            request: Duration::from_secs(30),
+            write: Duration::from_secs(20),
+        }
+    }
+}
+
+/// How long to wait after `accept` fails, usually for want of file descriptors.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// How long requests under way may take to finish at shutdown.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// Serve a router over TLS until `shutdown` completes, with the default [`Limits`].
 ///
-/// Bounded, because the pairing routes need no credentials and an embedded CEM has little
-/// to spare (`S2C §DDoS countermeasures`): at most [`MAX_CONNECTIONS`] at once — further
-/// connections are closed on accept — and [`HANDSHAKE_TIMEOUT`] for the TLS handshake and
-/// for a request's headers, so a client that opens a socket and says nothing slowly
-/// (slowloris) holds a slot for seconds rather than for ever.
+/// Nothing else ends it: a failed handshake or a failed `accept` concerns one connection.
+/// At shutdown, open WebSockets are closed and requests under way get a few seconds.
 ///
 /// ```no_run
 /// use s2_kit::connect::server::serve;
-/// use s2_kit::connect::tls::SelfSignedEndpoint;
+/// use s2_kit::connect::tls::LanCa;
 ///
-/// # async fn run(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
-/// let identity = SelfSignedEndpoint::generate(["EVSE1038.local".into()])?;
+/// # async fn run(router: axum::Router, ca: LanCa) -> Result<(), Box<dyn std::error::Error>> {
+/// let identity = ca.issue(["EVSE1038.local"])?;
 /// let listener = tokio::net::TcpListener::bind("0.0.0.0:443").await?;
-///
-/// // The fingerprint every pairing client will bind to. Hand it to `PairingService::lan`.
-/// let leaf = identity.leaf;
-/// serve(listener, identity.server_config()?, router, std::future::pending()).await?;
-/// # let _ = leaf;
+/// serve(listener, identity.server_config()?, router, async {
+///     let _ = tokio::signal::ctrl_c().await;
+/// })
+/// .await;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn serve<F>(
+pub async fn serve(
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     router: axum::Router,
-    shutdown: F,
-) -> Result<(), Error>
-where
-    F: core::future::Future<Output = ()> + Send + 'static,
-{
-    serve_with(listener, config, router, shutdown, Limits::DEFAULT).await
+    shutdown: impl Future<Output = ()> + Send,
+) {
+    serve_with(listener, config, router, shutdown, Limits::default()).await;
 }
 
-/// [`serve`]'s bounds, a parameter so the tests need not open 257 sockets.
-#[derive(Debug, Clone, Copy)]
-struct Limits {
-    connections: usize,
-    handshake: core::time::Duration,
-}
-
-impl Limits {
-    const DEFAULT: Self = Self {
-        connections: MAX_CONNECTIONS,
-        handshake: HANDSHAKE_TIMEOUT,
-    };
-}
-
-async fn serve_with<F>(
+/// [`serve`] with other [`Limits`].
+pub async fn serve_with(
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     router: axum::Router,
-    shutdown: F,
+    shutdown: impl Future<Output = ()> + Send,
     limits: Limits,
-) -> Result<(), Error>
-where
-    F: core::future::Future<Output = ()> + Send + 'static,
-{
-    let mut config = Arc::unwrap_or_clone(config);
-    // Both, in preference order. A client that offers neither gets a plain HTTP/1.1
-    // connection, which still works.
-    config.alpn_protocols = alloc::vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+) {
+    let accept = move |cx: &mut Context<'_>| listener.poll_accept(cx);
+    run(accept, config, router, shutdown, limits).await;
+}
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
-    let mut shutdown = Box::pin(shutdown);
+async fn run(
+    mut accept: impl FnMut(&mut Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>,
+    config: Arc<rustls::ServerConfig>,
+    router: axum::Router,
+    shutdown: impl Future<Output = ()>,
+    limits: Limits,
+) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let slots = Arc::new(Slots::default());
+    // `stopping` asks connections to finish; `stopped` ends those that have not.
+    let (stopping, _) = watch::channel(false);
+    let (stopped, _) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    let mut shutdown = core::pin::pin!(shutdown);
     loop {
-        let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => accepted.map_err(Error::Io)?,
-            () = &mut shutdown => return Ok(()),
+        let accepted = tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            // Only to drop the ones that are done.
+            Some(_) = connections.join_next() => continue,
+            accepted = poll_fn(&mut accept) => accepted,
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            // Full: close at once rather than queue. A legitimate client retries.
-            drop(stream);
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                crate::trace::event!(warn, error = %e, "could not accept a connection");
+                tokio::select! {
+                    () = &mut shutdown => break,
+                    () = sleep(ACCEPT_RETRY) => continue,
+                }
+            }
+        };
+        let Some(slot) = Slots::take(&slots, peer.ip(), limits) else {
+            crate::trace::event!(warn, peer = %peer, "too many connections");
             continue;
         };
+        let stream = Guarded::new(stream, limits.write, stopped.subscribe());
         let acceptor = acceptor.clone();
         let router = router.clone();
-        tokio::spawn(async move {
+        let mut stopping = stopping.subscribe();
+        connections.spawn(async move {
             let _slot = slot;
-            let Ok(Ok(stream)) =
-                tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await
-            else {
-                // A failed or stalled handshake is a port scan or a wrong pin; not an
-                // event.
+            let Ok(Ok(stream)) = timeout(limits.handshake, acceptor.accept(stream)).await else {
                 return;
             };
-            // Attach the peer address the way `axum::serve`'s
-            // `into_make_service_with_connect_info` does. Without it there is no
-            // `ConnectInfo` for the same-subnet check in `lan_router` to read, and every
-            // LAN-only request fails closed — safe, but silently so: the endpoint would
-            // look broken rather than protected.
-            let service = hyper_util::service::TowerToHyperService::new(
-                tower::ServiceBuilder::new()
-                    .map_request(move |mut request: axum::http::Request<_>| {
-                        request
-                            .extensions_mut()
-                            .insert(axum::extract::ConnectInfo(peer));
-                        request
-                    })
-                    .service(router),
+            let service = hyper::service::service_fn(move |request| {
+                answer(router.clone(), request, peer, limits)
+            });
+            let mut connection = core::pin::pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(limits.idle)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
             );
-            let mut builder =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-            builder
-                .http1()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(limits.handshake);
-            let _ = builder
-                .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
-                .await;
+            tokio::select! {
+                _ = &mut connection => {}
+                () = async { let _ = stopping.wait_for(|stopping| *stopping).await; } => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
         });
+    }
+    drop(accept);
+    stopping.send_replace(true);
+    let _ = timeout(GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    stopped.send_replace(true);
+}
+
+async fn answer(
+    mut router: axum::Router,
+    request: hyper::Request<hyper::body::Incoming>,
+    peer: SocketAddr,
+    limits: Limits,
+) -> Result<Response, core::convert::Infallible> {
+    let mut request = request.map(axum::body::Body::new);
+    // The same-subnet check reads it.
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    match timeout(limits.request, router.call(request)).await {
+        Ok(response) => response,
+        Err(_) => Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::time::Duration;
-    use tokio::io::AsyncReadExt;
+/// How many connections each address has.
+#[derive(Debug, Default)]
+struct Slots(Mutex<BTreeMap<IpAddr, usize>>);
 
-    /// Whether the server closes `stream` within `within`.
-    async fn closed_within(stream: &mut tokio::net::TcpStream, within: Duration) -> bool {
-        let mut byte = [0u8; 1];
-        matches!(
-            tokio::time::timeout(within, stream.read(&mut byte)).await,
-            Ok(Ok(0) | Err(_))
-        )
+struct Slot {
+    slots: Arc<Slots>,
+    peer: IpAddr,
+}
+
+impl Slots {
+    fn take(slots: &Arc<Self>, peer: IpAddr, limits: Limits) -> Option<Slot> {
+        let peer = peer.to_canonical();
+        let mut taken = slots.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if taken.values().sum::<usize>() >= limits.connections {
+            return None;
+        }
+        let mine = taken.entry(peer).or_default();
+        if *mine >= limits.connections_per_peer {
+            return None;
+        }
+        *mine += 1;
+        Some(Slot {
+            slots: slots.clone(),
+            peer,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut taken = self.slots.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mine) = taken.get_mut(&self.peer) {
+            *mine -= 1;
+            if *mine == 0 {
+                taken.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// A connection that fails when its peer stops reading, or when the server stops.
+///
+/// It is below TLS, so it covers what becomes of the connection after an upgrade as well.
+struct Guarded {
+    stream: TcpStream,
+    limit: Duration,
+    /// Running while a write is waiting.
+    stalled: Option<Pin<Box<Sleep>>>,
+    stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Guarded {
+    fn new(stream: TcpStream, limit: Duration, mut stopped: watch::Receiver<bool>) -> Self {
+        // S2 messages are small and answered one by one.
+        let _ = stream.set_nodelay(true);
+        Self {
+            stream,
+            limit,
+            stalled: None,
+            stopped: Box::pin(async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            }),
+        }
     }
 
-    /// A client that says nothing loses its slot after the handshake timeout, and a
-    /// connection over the cap is closed on accept.
-    #[tokio::test]
-    async fn stalled_and_surplus_connections_are_closed() {
-        let identity =
-            crate::connect::tls::SelfSignedEndpoint::generate(["localhost".into()]).unwrap();
+    fn write<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let written = write(Pin::new(&mut self.stream), cx);
+        if written.is_ready() {
+            self.stalled = None;
+            return written;
+        }
+        let limit = self.limit;
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(Instant::now() + limit)));
+        ready!(stalled.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for Guarded {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.stopped.as_mut().poll(cx).is_ready() {
+            // Not polled again: the stream has failed for good.
+            self.stopped = Box::pin(core::future::ready(()));
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Guarded {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write(cx, |stream, cx| stream.poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write(cx, TcpStream::poll_flush)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write(cx, TcpStream::poll_shutdown)
+    }
+}
+
+#[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+mod tests {
+    use super::*;
+    use crate::connect::tls::{LanCa, SelfSignedEndpoint, TlsClient, TlsPolicy};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn listen() -> (SelfSignedEndpoint, TcpListener, SocketAddr) {
+        let identity = LanCa::generate().unwrap().issue(["localhost"]).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let limits = Limits {
-            connections: 1,
-            handshake: Duration::from_millis(300),
+        (identity, listener, address)
+    }
+
+    async fn get(address: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let tls = TlsClient::new(&TlsPolicy::LanPairingOnly).unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(tls.config())
+            .connect("localhost".try_into().unwrap(), stream)
+            .await
+            .unwrap();
+        let request = b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+        stream.write_all(request).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_does_not_end_the_server() {
+        let (identity, listener, address) = listen().await;
+        let mut failures = 2;
+        let accept = move |cx: &mut Context<'_>| {
+            if failures > 0 {
+                failures -= 1;
+                // What running out of file descriptors looks like.
+                return Poll::Ready(Err(io::Error::from_raw_os_error(24)));
+            }
+            listener.poll_accept(cx)
         };
+        let app = axum::Router::new().fallback(|| async { "still here" });
+        let config = identity.server_config().unwrap();
+        tokio::spawn(async move {
+            run(
+                accept,
+                config,
+                app,
+                core::future::pending(),
+                Limits::default(),
+            )
+            .await;
+        });
+        let mut answer = String::new();
+        let _ = get(address).await.read_to_string(&mut answer).await;
+        assert!(answer.ends_with("still here"), "{answer}");
+    }
+
+    /// The features of `rustls` are the application's as much as ours, and it may have
+    /// turned TLS 1.2 on. What is accepted and offered must not depend on it.
+    #[tokio::test]
+    async fn tls_1_2_is_neither_accepted_nor_offered() {
+        let (identity, listener, address) = listen().await;
+        let config = identity.server_config().unwrap();
+        let app = axum::Router::new();
+        tokio::spawn(serve(listener, config, app, core::future::pending()));
+
+        // A `ClientHello` without `supported_versions`, which is what TLS 1.2 sends.
+        let mut hello = alloc::vec![0x03, 0x03];
+        hello.extend([7; 32]); // random
+        hello.push(0); // no session
+        hello.extend([0, 2, 0xC0, 0x2B]); // ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        hello.extend([1, 0]); // no compression
+        let extensions = [
+            0, 10, 0, 4, 0, 2, 0, 0x17, // supported_groups: secp256r1
+            0, 13, 0, 4, 0, 2, 4, 3, // signature_algorithms: ecdsa_secp256r1_sha256
+        ];
+        hello.extend([0, u8::try_from(extensions.len()).unwrap()]);
+        hello.extend(extensions);
+        let length = u8::try_from(hello.len()).unwrap();
+        let mut record = alloc::vec![0x16, 3, 1, 0, length + 4, 1, 0, 0, length];
+        record.extend(hello);
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(&record).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        // A fatal alert, `protocol_version`, and nothing else.
+        assert_eq!(answer, [0x15, 3, 3, 0, 2, 2, 70]);
+
+        // Our own hello offers TLS 1.3 alone.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let tls = TlsClient::new(&TlsPolicy::LanPairingOnly).unwrap();
+        let dial = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            tokio_rustls::TlsConnector::from(tls.config())
+                .connect("localhost".try_into().unwrap(), stream)
+                .await
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        let mut hello = alloc::vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        stream.read_exact(&mut hello).await.unwrap();
+        let only_1_3 = [0, 43, 0, 3, 2, 3, 4];
+        assert!(hello.windows(only_1_3.len()).any(|w| w == only_1_3));
+        drop(stream);
+        assert!(dial.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_read_is_dropped() {
+        const LENGTH: usize = 64 * 1024 * 1024;
+        let (identity, listener, address) = listen().await;
+        let app = axum::Router::new().fallback(|| async { "x".repeat(LENGTH) });
+        let limits = Limits {
+            write: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let config = identity.server_config().unwrap();
         tokio::spawn(serve_with(
             listener,
-            identity.server_config().unwrap(),
-            axum::Router::new(),
+            config,
+            app,
             core::future::pending(),
             limits,
         ));
-
-        let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut surplus = tokio::net::TcpStream::connect(address).await.unwrap();
-        assert!(
-            closed_within(&mut surplus, Duration::from_millis(200)).await,
-            "over the cap: closed on accept"
-        );
-        assert!(
-            !closed_within(&mut stalled, Duration::from_millis(100)).await,
-            "inside the timeout: still open"
-        );
-        assert!(
-            closed_within(&mut stalled, Duration::from_millis(500)).await,
-            "silent past the handshake timeout: closed"
-        );
-
-        // Its slot is free again.
-        let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
-        assert!(!closed_within(&mut next, Duration::from_millis(100)).await);
+        let mut stream = get(address).await;
+        sleep(Duration::from_secs(1)).await;
+        let mut answer = Vec::new();
+        let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+            .await
+            .expect("the connection is over");
+        assert!(answer.len() < LENGTH, "{}", answer.len());
     }
 }

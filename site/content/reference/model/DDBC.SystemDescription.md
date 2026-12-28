@@ -2,6 +2,7 @@
 title = "DDBC.SystemDescription"
 description = "The DDBC.SystemDescription type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "DDBC.SystemDescription — S2 data model"
 generated = true
 +++
 

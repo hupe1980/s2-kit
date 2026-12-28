@@ -1,21 +1,13 @@
-//! S2 Connect, end to end, over a real TLS connection on loopback.
+//! S2 Connect end to end: a real HTTPS server with a real self-signed certificate, and the
+//! real clients, on loopback.
 //!
-//! Everything else in this crate's test suite runs the protocol in memory, which proves
-//! the state machines and nothing about the wire. This one starts an actual HTTPS server
-//! with an actual self-signed certificate, points an actual `reqwest` client at it, and
-//! pairs — so the parts that only exist because there is a socket are exercised too:
-//!
-//! * the leaf fingerprint the HMAC binds to comes out of a genuine TLS handshake, not a
-//!   fixture, which is the one thing an in-memory test cannot check;
-//! * the mandatory one-second delay is a real second of wall-clock;
-//! * the status codes cross a real HTTP boundary, so a `403` that should have been a `401`
-//!   shows up as the wrong recovery rather than as a passing assertion;
-//! * the JSON is serialised and parsed by two independent code paths.
-//!
-//! A LAN pairing is the interesting case, because it is the one where TLS is deliberately
-//! unauthenticated until the challenge response says otherwise.
+//! A pairing takes a second at least, because the server must wait that long.
 
-#![cfg(all(feature = "connect-client", feature = "connect-server"))]
+#![cfg(all(
+    feature = "connect-client",
+    feature = "connect-server",
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,1437 +15,992 @@
     clippy::indexing_slicing
 )]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use s2_kit::connect::client::{Pairing, Session};
+use s2_kit::connect::client::{BoxError, Error, LanClient, Pairing, Session};
 use s2_kit::connect::proto::*;
 use s2_kit::connect::server::{
-    CommunicationServer, Endpoint, LocalSubnets, Memory, PairingKey, PairingService,
-    SessionService, Store, lan_router, router, serve, websocket_router,
+    Access, Endpoint, Event, Limits, LocalSubnets, MAX_BODY_BYTES, Memory, PairedNode, PairingKey,
+    Store, StoreError, lan_router, router, serve, serve_with, websocket_router,
 };
-use s2_kit::connect::tls::{Fingerprint, SelfSignedEndpoint};
-use s2_kit::io::Driver;
+use s2_kit::connect::tls::{LanCa, SelfSignedEndpoint, TlsClient, TlsPolicy};
+use s2_kit::io::{Dialled, Driver, WebSocket};
 use s2_kit::prelude::{CemConfig, CemSession, MessageKind, RmConfig, RmEvent, RmSession};
-use s2_kit::types::Timestamp;
+use s2_kit::types::{Timestamp, WireProfile};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
-/// A running endpoint: a CEM in the LAN that Resource Managers pair with.
-struct Harness {
-    base_url: String,
-    store: Arc<Memory>,
-    cem_node: NodeId,
-    endpoint: Endpoint,
-    shutdown: tokio::sync::oneshot::Sender<()>,
+// ---------------------------------------------------------------------------
+// Two homes to pair in
+// ---------------------------------------------------------------------------
+
+fn id(id: &str) -> NodeId {
+    NodeId::parse(id).unwrap()
 }
 
-fn node(id: &str, role: Role, model: &str) -> NodeDescription {
+fn node(name: &str, role: Role) -> NodeDescription {
     NodeDescription {
-        id: NodeId::parse(id).expect("a legal id"),
+        id: id(name),
         brand: "Acme".into(),
         logo_url: None,
-        kind: if role == Role::Cem { "CEM" } else { "EVSE" }.into(),
-        model_name: model.into(),
+        kind: "test".into(),
+        model_name: format!("model of {name}"),
         user_defined_name: None,
         role,
     }
 }
 
-fn key(local: NodeId, remote: NodeId) -> PairingKey {
-    PairingKey { local, remote }
-}
-
-fn endpoint_description(deployment: Deployment) -> EndpointDescription {
+fn in_lan() -> EndpointDescription {
     EndpointDescription {
-        name: Some("Acme home hub".into()),
+        name: Some("Acme home".into()),
         logo_url: None,
-        deployment: Some(deployment),
+        deployment: Some(Deployment::Lan),
     }
 }
 
-async fn start() -> Harness {
-    let identity = SelfSignedEndpoint::generate(["localhost".into(), "127.0.0.1".into()])
-        .expect("a self-signed CA and leaf");
-    let leaf = identity.leaf;
-    let config = identity.server_config().expect("a server config");
+fn token() -> PairingToken {
+    PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap()
+}
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a loopback port");
-    let port = listener.local_addr().expect("a bound address").port();
-    // Unversioned, as a DNS-SD `pairingUrl` and an `initiateSessionUrl` are: every client
-    // reads the version index here first.
-    let base_url = format!("https://localhost:{port}/");
+fn code(code: &str) -> PairingCode {
+    PairingCode::parse(code, TokenKind::Static).unwrap()
+}
 
-    let store = Memory::new();
-    let cem = node("cem-1", Role::Cem, "Home hub");
-    let cem_node = cem.id;
-    store.add_node(cem, Some(NodeIdAlias::parse("hub7").unwrap()));
+/// `persist` for a disk that works.
+#[allow(clippy::unnecessary_wraps)]
+fn stored(_: &Peer) -> Result<(), BoxError> {
+    Ok(())
+}
 
-    // This CEM is in the LAN and so is the RM, which makes the CEM the communication
-    // server — so it is the side that hands out connection details: where, and which CA.
-    // The access token is minted per pairing.
-    let pairing = Arc::new(
-        PairingService::lan(store.clone(), endpoint_description(Deployment::Lan), leaf)
-            .as_communication_server(CommunicationServer {
-                initiate_session_url: base_url.clone(),
-                ca: Fingerprint::of(&identity.ca),
-            }),
+/// A [`Memory`] whose disk can fill up.
+struct Disk {
+    memory: Arc<Memory>,
+    full: AtomicBool,
+}
+
+impl Store for Disk {
+    fn nodes(&self) -> Result<Vec<(NodeDescription, Option<NodeIdAlias>)>, StoreError> {
+        self.memory.nodes()
+    }
+    fn pairing_token(
+        &self,
+        node: NodeId,
+        now: Timestamp,
+    ) -> Result<Option<PairingToken>, StoreError> {
+        self.memory.pairing_token(node, now)
+    }
+    fn pairings(&self) -> Result<Vec<PairedNode>, StoreError> {
+        self.memory.pairings()
+    }
+    fn save(&self, pairing: &PairedNode) -> Result<(), StoreError> {
+        if self.full.load(SeqCst) {
+            return Err("disk full".into());
+        }
+        // Through JSON, so that what is tested is what a real store reads back.
+        let row = serde_json::to_string(pairing)?;
+        self.memory.save(&serde_json::from_str(&row)?)
+    }
+    fn remove(&self, key: PairingKey) -> Result<(), StoreError> {
+        self.memory.remove(key)
+    }
+}
+
+/// A running LAN endpoint with one node, whose alias is its identifier without the dash,
+/// open for pairing with [`token`].
+struct Home {
+    base: String,
+    port: u16,
+    disk: Arc<Disk>,
+    endpoint: Arc<Endpoint>,
+    identity: SelfSignedEndpoint,
+    events: Arc<Mutex<Vec<Event>>>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    served: tokio::task::JoinHandle<()>,
+}
+
+async fn home(name: &str, role: Role) -> Home {
+    let memory = Memory::new();
+    let alias = NodeIdAlias::parse(&name.replace('-', "")).unwrap();
+    memory.add_node(node(name, role), Some(alias));
+    memory.open_for_pairing(id(name), token());
+    let disk = Arc::new(Disk {
+        memory,
+        full: AtomicBool::new(false),
+    });
+    home_with(disk, &LanCa::generate().unwrap(), Limits::default()).await
+}
+
+async fn home_with(disk: Arc<Disk>, ca: &LanCa, limits: Limits) -> Home {
+    let identity = ca.issue(["localhost"]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("https://localhost:{port}/");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let endpoint = Arc::new(
+        Endpoint::lan(disk.clone(), in_lan(), identity.leaf)
+            .with_communication_server(CommunicationServer {
+                initiate_session_url: base.clone(),
+                websocket_url: format!("wss://localhost:{port}/s2"),
+                ca: identity.ca,
+            })
+            .on_event(move |event| log.lock().unwrap().push(event)),
     );
-    let session = Arc::new(SessionService::new(
-        store.clone(),
-        format!("wss://localhost:{port}/s2"),
-    ));
-    let endpoint = Endpoint::new(pairing, session);
-    // A LAN endpoint, so the LAN-only routes are mounted — behind the subnet check they
-    // require. The tests dial 127.0.0.1, so loopback is admitted explicitly.
-    //
-    // `/s2` is merged in as well, so the endpoint is a complete one: the token
-    // `confirmAccessToken` hands out is a token something here will actually check.
-    let app = lan_router(
-        endpoint.clone(),
-        LocalSubnets::detect()
-            .expect("this host's interfaces")
-            .allowing_loopback(),
-    )
-    .merge(websocket_router(
+    let subnets = LocalSubnets::detect().unwrap().allowing_loopback();
+    let app = lan_router(endpoint.clone(), subnets).merge(websocket_router(
         endpoint.clone(),
         "/s2",
-        |_node, socket| async move {
-            // The manager's side of one S2 session, for as long as the socket lasts.
-            let mut cem = CemSession::new(
-                CemConfig::default().pre_negotiated(s2_kit::types::WireProfile::V1_0_0),
-            );
+        |_pairing, socket| async move {
+            let config = CemConfig::default().pre_negotiated(WireProfile::V1_0_0);
+            let mut cem = CemSession::new(config);
             cem.open(Timestamp::now());
-            let mut driver = Driver::new(socket);
-            let _ = driver.run(&mut cem, |_event, _session| {}).await;
+            let _ = Driver::new(socket).run(&mut cem, |_, _| {}).await;
         },
     ));
-
-    let (shutdown, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = serve(listener, config, app, async {
-            let _ = rx.await;
-        })
-        .await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let config = identity.server_config().unwrap();
+    let served = tokio::spawn(async move {
+        let stop = async { drop(stopped.await) };
+        serve_with(listener, config, app, stop, limits).await;
     });
-
-    // Let the accept loop reach its first poll.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    Harness {
-        base_url,
-        store,
-        cem_node,
+    Home {
+        base,
+        port,
+        disk,
         endpoint,
+        identity,
+        events,
         shutdown,
+        served,
     }
 }
 
-impl Harness {
-    /// Serve `/s2` over plain HTTP on another port, and return its `ws://` base.
-    ///
-    /// The same [`Endpoint`], so the same issued-token registry: what this proves is the
-    /// route and the bearer check, which TLS neither helps nor hinders.
-    async fn serve_websocket(&self) -> String {
-        let app = websocket_router(self.endpoint.clone(), "/s2", |_node, socket| async move {
-            let mut cem = CemSession::new(
-                CemConfig::default().pre_negotiated(s2_kit::types::WireProfile::V1_0_0),
-            );
-            cem.open(Timestamp::now());
-            let mut driver = Driver::new(socket);
-            let _ = driver.run(&mut cem, |_event, _session| {}).await;
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a loopback port");
-        let port = listener.local_addr().expect("a bound address").port();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        format!("ws://127.0.0.1:{port}")
+impl Home {
+    fn pairing(&self, local: &str, remote: &str) -> Option<PairedNode> {
+        let (local, remote) = (id(local), id(remote));
+        self.disk.pairing(PairingKey { local, remote }).unwrap()
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(());
+        self.served.await.unwrap();
     }
 }
 
-fn rm_client(base_url: &str) -> Pairing {
-    Pairing::lan(
-        base_url,
-        node("rm-1", Role::Rm, "Charger 9000"),
-        endpoint_description(Deployment::Lan),
-    )
-    .expect("a pairing client")
+/// A client pairing with the home at `base`.
+fn pairing(base: &str, name: &str, role: Role) -> Pairing {
+    Pairing::lan(base, node(name, role), in_lan()).unwrap()
 }
 
-#[tokio::test]
-async fn a_lan_pairing_completes_over_real_tls() {
-    let harness = start().await;
-    let token = PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap();
-    harness.store.open_for_pairing(harness.cem_node, token);
-
-    let code = PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap();
-    let paired = rm_client(&harness.base_url)
-        .run(code, Timestamp::now())
+/// `rm-1` paired with the CEM `cem-1`, and its side of the sessions.
+async fn paired() -> (Home, Session) {
+    let hub = home("cem-1", Role::Cem).await;
+    let made = pairing(&hub.base, "rm-1", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
         .await
-        .expect("the pairing must complete");
-
-    // The RM learned who it paired with, and the CEM recorded it.
-    assert_eq!(paired.pairing.remote.id, harness.cem_node);
-    assert_eq!(paired.pairing.remote.model_name, "Home hub");
-    let stored = harness
-        .store
-        .paired(key(harness.cem_node, paired.pairing.local))
-        .expect("the server stored the pairing");
-    assert_eq!(stored.remote.model_name, "Charger 9000");
-
-    // Both LAN, so the CEM is the communication server and supplied the details.
-    assert_eq!(paired.pairing.communication_server, Role::Cem);
-    assert!(!paired.pairing.details.initiate_session_url.is_empty());
-
-    // And the RM captured a certificate to pin — without it, every later connection to
-    // this device would be unauthenticated.
-    let identity = paired.identity.as_ref().expect("a captured identity");
-    assert!(paired.policy().authenticates());
-    // The chain is leaf-then-CA, and what gets pinned is the CA.
-    assert_eq!(identity.chain.len(), 2);
-    assert_eq!(identity.root, Fingerprint::of(&identity.chain[1]));
-    assert_eq!(paired.pin(), Some(identity.root));
-    // The server said which CA, in the spec's encoding, and it is the one we pinned.
-    assert_eq!(
-        paired.pairing.details.ca_fingerprint(),
-        Some(*identity.root.as_bytes())
-    );
-    assert!(
-        !paired.pairing.details.initiate_session_url.contains("/v1"),
-        "initiateSessionUrl \"does not include the version number\""
-    );
-
-    let _ = harness.shutdown.send(());
+        .unwrap();
+    let session = Session::new(made.peer().unwrap()).unwrap();
+    (hub, session)
 }
 
-#[tokio::test]
-async fn a_session_is_initiated_against_the_pinned_certificate() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-
-    // Everything from here runs against the pinned CA, not the pairing policy.
-    let policy = paired.policy();
-    assert!(policy.authenticates());
-    let mut session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &policy,
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .expect("a session client");
-
-    let credentials = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("session initiation must succeed");
-    assert!(credentials.websocket_url.starts_with("wss://"));
-    assert_eq!(
-        credentials.profile,
-        Some(s2_kit::types::WireProfile::V1_0_0)
-    );
-    assert!(!credentials.is_expired(Timestamp::now()));
-
-    // The token rotated, and the old one is gone on both sides.
-    assert_eq!(session.tokens().len(), 1);
-    let now_current = session.tokens().current().unwrap();
-    assert!(!now_current.verify(&paired.pairing.details.access_token));
-
-    // A second session works too, which is the whole point of rotation being safe.
-    let again = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("a second session");
-    assert!(again.websocket_url.starts_with("wss://"));
-
-    let _ = harness.shutdown.send(());
-}
-
-/// A transport failure leaves `client::Session` ready to try again. Without the
-/// restart the second attempt would fail on its own state machine (`OutOfOrder`), not on
-/// the network.
-#[tokio::test]
-async fn a_transport_failure_leaves_the_session_restartable() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-    let mut session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &paired.policy(),
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .expect("a session client");
-
-    // The endpoint goes away.
-    let _ = harness.shutdown.send(());
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    for attempt in 1..=2 {
-        let error = session.initiate(Timestamp::now()).await.unwrap_err();
-        assert!(
-            matches!(error, s2_kit::connect::client::Error::Transport { .. }),
-            "attempt {attempt}: {error}"
-        );
+/// That pairing, as the hub knows it.
+fn hub_key() -> PairingKey {
+    PairingKey {
+        local: id("cem-1"),
+        remote: id("rm-1"),
     }
-    assert_eq!(
-        session.tokens().len(),
-        1,
-        "a transport failure costs no token"
-    );
 }
 
-/// The fifteen-second pairing budget is read from the clock at each step, not
-/// from the `now` the attempt started with.
-#[tokio::test]
-async fn the_pairing_budget_is_read_from_the_clock_at_each_step() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    // Sixteen seconds pass between starting the attempt and its next step.
-    let started = Timestamp::now();
-    let error = rm_client(&harness.base_url)
-        .with_clock(|| {
-            Timestamp::now()
-                .checked_add(s2_kit::types::Duration::from_secs(16))
-                .unwrap()
-        })
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            started,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            s2_kit::connect::client::Error::Protocol(ConnectError::Expired { .. })
-        ),
-        "{error}"
-    );
-    let _ = harness.shutdown.send(());
+/// A client that takes any certificate, for requests the crate's own clients never make.
+fn raw() -> reqwest::Client {
+    let tls = TlsClient::new(&TlsPolicy::LanPairingOnly).unwrap();
+    reqwest::Client::builder()
+        .use_preconfigured_tls((*tls.config()).clone())
+        .build()
+        .unwrap()
 }
 
-/// Pair, initiate, connect, and speak S2 — the whole of S2 Connect in one test.
-///
-/// A token nothing ever checks proves nothing, so this is the step that says the
-/// `Authorization` header the client sends is the one the server is holding.
-#[tokio::test]
-async fn the_communication_token_opens_exactly_one_websocket() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-
-    let mut session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &paired.policy(),
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .expect("a session client");
-    let credentials = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("session initiation must succeed");
-
-    // The server is holding exactly one token, waiting to be spent.
-    assert_eq!(harness.endpoint.session().pending_connections(), 1);
-
-    // A bearer the server never issued does not get in.
-    assert!(
-        harness
-            .endpoint
-            .session()
-            .authorize_connection("not a token this endpoint issued", Timestamp::now())
-            .is_none()
-    );
-    assert_eq!(harness.endpoint.session().pending_connections(), 1);
-
-    // The real one does, once — and identifies which paired node is connecting.
-    let pairing = harness
-        .endpoint
-        .session()
-        .authorize_connection(credentials.websocket_token.as_str(), Timestamp::now())
-        .expect("the token the client was handed must open the door");
-    assert_eq!(pairing, key(harness.cem_node, paired.pairing.local));
-    // "Valid for a single connection": the second attempt is refused.
-    assert!(
-        harness
-            .endpoint
-            .session()
-            .authorize_connection(credentials.websocket_token.as_str(), Timestamp::now())
-            .is_none()
-    );
-    assert_eq!(harness.endpoint.session().pending_connections(), 0);
-
-    // And now the route itself, over a real HTTP upgrade. This first half is about the
-    // header, the 401 and the session that follows; the `wss://` half is below.
-    let ws_base = harness.serve_websocket().await;
-
-    // No bearer at all: refused before the upgrade.
-    assert!(
-        s2_kit::io::WebSocket::connect(&format!("{ws_base}/s2"), None)
-            .await
-            .is_err(),
-        "an unauthenticated upgrade must not be accepted"
-    );
-
-    let credentials = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("a second initiation");
-    let token = credentials.websocket_token.as_str().to_string();
-    // Plain `ws://` on purpose — this half tests the route, not TLS — so the bearer has
-    // to be let through explicitly: by default it never crosses an unencrypted socket.
-    let plaintext = s2_kit::io::WebSocketOptions::default()
-        .bearer(&token)
-        .allow_insecure_bearer();
-    let socket = s2_kit::io::WebSocket::open(&format!("{ws_base}/s2"), &plaintext)
-        .await
-        .expect("the communication token must open the socket");
-
-    // The manager on the other side is a real `CemSession` on a pre-negotiated profile,
-    // so a real `RmSession` here can describe itself and be acknowledged.
-    let mut rm = RmSession::new(
-        RmConfig::default().pre_negotiated(s2_kit::types::WireProfile::V1_0_0),
-        s2_kit::testing::battery_details(),
-    );
-    rm.open(Timestamp::now());
-    let mut driver = Driver::new(socket);
-    let mut acked = false;
-    for _ in 0..8 {
-        driver.step(&mut rm).await.expect("the socket must stay up");
-        while let Some(event) = rm.poll_event() {
-            if matches!(&event, RmEvent::Acked(handle)
-                if handle.kind == MessageKind::ResourceManagerDetails)
-            {
-                acked = true;
-            }
-        }
-        if acked {
-            break;
-        }
-    }
-    assert!(
-        acked,
-        "the manager behind the WebSocket must acknowledge the resource's details"
-    );
-
-    // And the token is spent: the same one will not open a second socket.
-    assert!(
-        s2_kit::io::WebSocket::open(&format!("{ws_base}/s2"), &plaintext)
-            .await
-            .is_err(),
-        "a communication token is valid for a single connection"
-    );
-    // Without the opt-in, the bearer never leaves over plaintext at all.
-    assert!(
-        s2_kit::io::WebSocket::connect(&format!("{ws_base}/s2"), Some(&token))
-            .await
-            .is_err()
-    );
-
-    let _ = harness.shutdown.send(());
-}
-
-/// The LAN case the specification actually describes: `wss://` against the pinned CA.
-///
-/// A WebSocket client that verifies against a bundled root list cannot reach a conforming
-/// LAN endpoint at all, and one that skips verification is not running the protocol.
-#[tokio::test]
-async fn the_websocket_runs_over_tls_against_the_pinned_certificate() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-    let policy = paired.policy();
-
-    let mut session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &policy,
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .expect("a session client");
-    let credentials = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("session initiation must succeed");
-
-    // The URL the endpoint published is the one dialled, verbatim — `wss://`, on the
-    // same TLS listener the pairing ran against.
-    assert!(credentials.websocket_url.starts_with("wss://"));
-
-    // The public-PKI dialler cannot reach it, and should not be able to: a bundled root
-    // list has never heard of a certificate a hub minted for itself this morning.
-    assert!(
-        s2_kit::io::WebSocket::connect(
-            &credentials.websocket_url,
-            Some(credentials.websocket_token.as_str()),
-        )
-        .await
-        .is_err(),
-        "the public PKI must not vouch for a self-signed LAN certificate"
-    );
-
-    let credentials = session
-        .initiate(Timestamp::now())
-        .await
-        .expect("a fresh token, the last one having been spent on a failed dial");
-    let socket = s2_kit::io::WebSocket::connect_with_policy(
+async fn dial(session: &mut Session) -> Dialled {
+    let credentials = session.initiate(stored).await.unwrap();
+    WebSocket::connect_with_policy(
         &credentials.websocket_url,
         Some(credentials.websocket_token.as_str()),
-        &policy,
+        &session.policy(),
     )
     .await
-    .expect("the pinned CA must be what the WebSocket verifies against");
+    .unwrap()
+}
 
+/// An `RmSession` over a socket, until the manager behind it acknowledges its details.
+async fn speak(socket: Dialled) -> (Driver<Dialled>, RmSession) {
     let mut rm = RmSession::new(
-        RmConfig::default().pre_negotiated(s2_kit::types::WireProfile::V1_0_0),
+        RmConfig::default().pre_negotiated(WireProfile::V1_0_0),
         s2_kit::testing::battery_details(),
     );
     rm.open(Timestamp::now());
     let mut driver = Driver::new(socket);
-    let mut acked = false;
     for _ in 0..8 {
-        driver.step(&mut rm).await.expect("the socket must stay up");
+        driver.step(&mut rm).await;
         while let Some(event) = rm.poll_event() {
-            if matches!(&event, RmEvent::Acked(handle)
-                if handle.kind == MessageKind::ResourceManagerDetails)
+            if let RmEvent::Acked(handle) = event
+                && handle.kind == MessageKind::ResourceManagerDetails
             {
-                acked = true;
+                return (driver, rm);
             }
         }
-        if acked {
-            break;
-        }
     }
-    assert!(acked, "the two engines must talk over the TLS WebSocket");
+    panic!("the manager did not answer");
+}
 
-    // And the pairing-only policy is refused outright, rather than opening an
-    // unauthenticated session that looks like it worked.
-    let credentials = session.initiate(Timestamp::now()).await.expect("another");
-    let refused = s2_kit::io::WebSocket::connect_with_policy(
-        &credentials.websocket_url,
-        Some(credentials.websocket_token.as_str()),
-        &s2_kit::connect::tls::TlsPolicy::LanPairingOnly,
-    )
-    .await;
-    assert!(refused.is_err());
+async fn closes(driver: &mut Driver<Dialled>, rm: &mut RmSession) -> bool {
+    let closed = async {
+        while !rm.state().is_closed() {
+            driver.step(rm).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), closed)
+        .await
+        .is_ok()
+}
 
-    let _ = harness.shutdown.send(());
+// ---------------------------------------------------------------------------
+// Pairing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_resource_manager_pairs_with_a_hub_and_pins_its_ca() {
+    let hub = home("cem-1", Role::Cem).await;
+    let made = pairing(&hub.base, "rm-1", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
+        .await
+        .unwrap();
+    assert_eq!(made.remote.model_name, "model of cem-1");
+    assert_eq!(made.communication_server, Role::Cem);
+    let peer = made.peer().unwrap();
+    assert_eq!(peer.pin, Some(hub.identity.ca));
+    assert_eq!(peer.initiate_session_url, hub.base, "without a version");
+    assert!(peer.policy().authenticates());
+
+    let stored = hub.pairing("cem-1", "rm-1").unwrap();
+    assert_eq!(stored.remote.model_name, "model of rm-1");
+    assert!(matches!(
+        &hub.events.lock().unwrap()[..],
+        [Event::Paired { displaced, .. }] if displaced.is_empty()
+    ));
+    hub.stop().await;
 }
 
 /// `S2C §Pairing process`: "A CEM can be paired with multiple RMs at the same time. A RM
-/// can only be paired with one CEM at a time."
-///
-/// Nothing in the pairing exchange enforces the second sentence — each attempt succeeds on
-/// its own terms — and a device that answers to two energy managers takes two sets of
-/// instructions.
+/// can only be paired with one CEM at a time." Here the CEMs are the pairing clients, and
+/// so the communication servers.
 #[tokio::test]
-async fn a_resource_manager_pairs_with_one_energy_manager_at_a_time() {
-    // This endpoint hosts the *RM*, and two different CEMs pair with it in turn.
-    let identity = SelfSignedEndpoint::generate(["localhost".into()]).unwrap();
-    let leaf = identity.leaf;
-    let config = identity.server_config().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let base_url = format!("https://localhost:{port}/");
-
-    let store = Memory::new();
-    let rm = node("rm-1", Role::Rm, "Charger 9000");
-    let rm_node = rm.id;
-    store.add_node(rm, Some(NodeIdAlias::parse("evse1").unwrap()));
-
-    // Both LAN, so the *client* (a CEM) is the communication server and posts its own
-    // connection details; this endpoint hands out none.
-    let pairing = Arc::new(PairingService::lan(
-        store.clone(),
-        endpoint_description(Deployment::Lan),
-        leaf,
-    ));
-    let session = Arc::new(SessionService::new(
-        store.clone(),
-        format!("wss://localhost:{port}/s2"),
-    ));
-    let app = router(Endpoint::new(pairing, session));
-    let (shutdown, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = serve(listener, config, app, async {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    let mut paired_ids = Vec::new();
-    for which in ["cem-1", "cem-2"] {
-        if !paired_ids.is_empty() {
-            // The per-node rate limit is real, and `finalizePairing` starts its second.
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+async fn a_hub_pairs_with_a_resource_manager_and_displaces_the_previous_one() {
+    let charger = home("rm-1", Role::Rm).await;
+    let mut hubs = Vec::new();
+    for name in ["cem-1", "cem-2"] {
+        if !hubs.is_empty() {
+            // The charger takes one attempt a second.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
         }
-        store.open_for_pairing(
-            rm_node,
-            PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-        );
-        let client = Pairing::lan(
-            &base_url,
-            node(which, Role::Cem, "Home hub"),
-            endpoint_description(Deployment::Lan),
-        )
-        .unwrap();
-        // Both LAN, so the CEM is the communication server and is the side that posts
-        // where to connect.
-        let own_details = ConnectionDetails::new(
-            format!("https://localhost:{port}/"),
-            AccessToken::from_entropy(&[9u8; 32]).unwrap(),
-        )
-        .with_ca_fingerprint(&[0xCA; 32]);
-        let paired = client
-            .run_with_entropy(
-                PairingCode::parse("evse1-A1b2C3d4", TokenKind::Static).unwrap(),
-                Timestamp::now(),
-                &[0xC3u8; 32],
-                Some(own_details),
-            )
+        let hub = home(name, Role::Cem).await;
+        pairing(&charger.base, name, Role::Cem)
+            .with_communication_server(CommunicationServer {
+                initiate_session_url: hub.base.clone(),
+                websocket_url: format!("wss://localhost:{}/s2", hub.port),
+                ca: hub.identity.ca,
+            })
+            .to_node(id("rm-1"))
+            .run_and_store(code("A1b2C3d4"), |made| hub.endpoint.adopt(made.clone()))
             .await
-            .unwrap_or_else(|e| panic!("{which} must pair: {e}"));
-        paired_ids.push(paired.pairing.local);
+            .unwrap();
+        hubs.push(hub);
     }
-
-    // Exactly one survives, and it is the most recent.
-    let remaining = store.pairings_of(rm_node);
-    assert_eq!(
-        remaining.len(),
-        1,
-        "a Resource Manager must not stay paired with two managers: {remaining:?}"
-    );
-    assert_eq!(remaining[0], key(rm_node, paired_ids[1]));
-    assert!(
-        store.paired(key(rm_node, paired_ids[0])).is_none(),
-        "the first CEM is gone"
-    );
-    // And the one that stayed knows which CA to pin when it dials the CEM (6B).
-    assert_eq!(
-        store
-            .paired(key(rm_node, paired_ids[1]))
-            .and_then(|p| p.pin())
-            .map(|pin| *pin.as_bytes()),
-        Some([0xCA; 32])
-    );
-
-    let _ = shutdown.send(());
-}
-
-#[tokio::test]
-async fn the_wrong_pairing_code_is_refused_and_costs_a_second() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-
-    // The client verifies the server's response in step 4, so a wrong token fails there.
-    let started = std::time::Instant::now();
-    let error = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-WRONGTOKEN", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect_err("a wrong token cannot pair");
-    assert!(
-        matches!(
-            error,
-            s2_kit::connect::client::Error::Protocol(ConnectError::ChallengeFailed)
-        ),
-        "{error:?}"
-    );
-    // The mandatory delay applied even to the failure, which is what bounds guessing.
-    assert!(
-        started.elapsed() >= std::time::Duration::from_secs(1),
-        "the server answered in {:?}, faster than the specification allows",
-        started.elapsed()
-    );
-    assert!(
-        harness
-            .store
-            .paired(key(harness.cem_node, NodeId::parse("rm-1").unwrap()))
-            .is_none()
-    );
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn a_node_that_is_not_open_for_pairing_says_so_by_name() {
-    let harness = start().await;
-    // No `open_for_pairing`: the device's button has not been pressed.
-    let error = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect_err("there is no token to pair against");
-
-    let s2_kit::connect::client::Error::Http { status, detail, .. } = &error else {
-        panic!("expected an HTTP error, got {error:?}");
+    let old = {
+        let events = charger.events.lock().unwrap();
+        let [_, Event::Paired { pairing, displaced }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(pairing.remote.id, id("cem-2"));
+        assert_eq!(displaced.len(), 1);
+        displaced[0].peer().unwrap().clone()
     };
-    assert_eq!(status.0, 400);
-    // The named reason, so a user interface can say "press the button on the device"
-    // rather than "pairing failed".
-    let body: PairingRefused =
-        serde_json::from_str(detail.as_deref().expect("a body")).expect("the schema's body");
-    assert_eq!(
-        body.error_message,
-        PairingErrorMessage::NoValidPairingTokenOnPairingServer
-    );
+    assert_eq!(charger.disk.pairings().unwrap().len(), 1);
 
-    let _ = harness.shutdown.send(());
+    // The charger connects to the new one, keeping its tokens in the endpoint's store.
+    let stored = charger.pairing("rm-1", "cem-2").unwrap();
+    let mut session = Session::new(stored.peer().unwrap().clone()).unwrap();
+    for _ in 0..2 {
+        session
+            .initiate(|peer| charger.endpoint.save_peer(peer))
+            .await
+            .unwrap();
+    }
+    let stored = charger.pairing("rm-1", "cem-2").unwrap();
+    let mut session = Session::new(stored.peer().unwrap().clone()).unwrap();
+    session.initiate(self::stored).await.unwrap();
+
+    // And tells the old one.
+    assert!(hubs[0].pairing("cem-1", "rm-1").is_some());
+    Session::new(old.clone()).unwrap().unpair().await.unwrap();
+    assert!(hubs[0].pairing("cem-1", "rm-1").is_none());
+    assert!(
+        charger.endpoint.save_peer(&old).is_err(),
+        "a pairing that ended is not brought back"
+    );
+}
+
+/// Somebody between the two passes the first request on untouched, so that the challenge
+/// succeeds, and answers the next connection himself.
+#[tokio::test]
+async fn nobody_takes_a_pairing_over_after_the_challenge() {
+    let hub = home("cem-1", Role::Cem).await;
+    let evil = LanCa::generate().unwrap().issue(["localhost"]).unwrap();
+    let evil = tokio_rustls::TlsAcceptor::from(evil.server_config().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let loot = Arc::new(Mutex::new(Vec::new()));
+    let (taken, hub_port) = (loot.clone(), hub.port);
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = TcpStream::connect(("127.0.0.1", hub_port)).await.unwrap();
+        let (mut up, mut down) = (vec![0; 65_536], vec![0; 65_536]);
+        let mut asked = Instant::now();
+        loop {
+            tokio::select! {
+                n = client.read(&mut up) => {
+                    let n = n.unwrap();
+                    server.write_all(&up[..n]).await.unwrap();
+                    asked = Instant::now();
+                }
+                n = server.read(&mut down) => {
+                    let n = n.unwrap();
+                    client.write_all(&down[..n]).await.unwrap();
+                    // The answer that took a second is the acceptance. Cut the line.
+                    if asked.elapsed() > Duration::from_millis(700) {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(client);
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            if let Ok(mut client) = evil.accept(client).await {
+                let mut request = vec![0; 65_536];
+                let n = client.read(&mut request).await.unwrap_or(0);
+                if n > 0 {
+                    let text = String::from_utf8_lossy(&request[..n]).into_owned();
+                    taken.lock().unwrap().push(text);
+                }
+            }
+        }
+    });
+    let result = pairing(&format!("https://localhost:{port}/"), "rm-1", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
+        .await;
+    assert!(matches!(result, Err(Error::Transport { .. })), "{result:?}");
+    assert!(
+        loot.lock().unwrap().is_empty(),
+        "{:?}",
+        loot.lock().unwrap()
+    );
+    assert!(hub.pairing("cem-1", "rm-1").is_none());
+}
+
+/// The rate limit is one attempt at a time for each node, so an attempt that is given up
+/// without a word would block the node for fifteen seconds.
+#[tokio::test]
+async fn a_wrong_code_costs_a_second_and_does_not_block_the_right_one() {
+    let hub = home("cem-1", Role::Cem).await;
+    let client = pairing(&hub.base, "rm-1", Role::Rm);
+    let started = Instant::now();
+    let result = client.run(code("cem1-WRONGTOKEN")).await;
+    assert!(matches!(
+        result,
+        Err(Error::Protocol(ConnectError::ChallengeFailed))
+    ));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    client.run(code("cem1-A1b2C3d4")).await.unwrap();
 }
 
 #[tokio::test]
-async fn an_unknown_alias_is_not_found_rather_than_generically_refused() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let error = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("nosuch-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect_err("no such node");
-    let s2_kit::connect::client::Error::Http { detail, .. } = &error else {
-        panic!("expected an HTTP error, got {error:?}");
-    };
-    let body: PairingRefused =
-        serde_json::from_str(detail.as_deref().expect("a body")).expect("the schema's body");
-    assert_eq!(body.error_message, PairingErrorMessage::NodeNotFound);
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn two_customer_energy_managers_will_not_pair() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let error = Pairing::lan(
-        &harness.base_url,
-        node("cem-2", Role::Cem, "Another hub"),
-        endpoint_description(Deployment::Lan),
-    )
-    .unwrap()
-    .run(
-        PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-        Timestamp::now(),
-    )
-    .await
-    .expect_err("a CEM cannot pair with a CEM");
-
-    let s2_kit::connect::client::Error::Http { detail, .. } = &error else {
-        panic!("expected an HTTP error, got {error:?}");
-    };
-    let body: PairingRefused =
-        serde_json::from_str(detail.as_deref().expect("a body")).expect("the schema's body");
+async fn a_refusal_says_why() {
+    let hub = home("cem-1", Role::Cem).await;
+    let refused =
+        async |name, role, typed| match pairing(&hub.base, name, role).run(code(typed)).await {
+            Err(Error::Protocol(ConnectError::Refused(refused))) => refused.error_message,
+            other => panic!("{other:?}"),
+        };
     assert_eq!(
-        body.error_message,
+        refused("rm-1", Role::Rm, "nosuch-A1b2C3d4").await,
+        PairingErrorMessage::NodeNotFound
+    );
+    assert_eq!(
+        refused("cem-2", Role::Cem, "cem1-A1b2C3d4").await,
         PairingErrorMessage::InvalidCombinationOfRoles
     );
-
-    let _ = harness.shutdown.send(());
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    hub.disk.memory.close_pairing(id("cem-1"));
+    assert_eq!(
+        refused("rm-1", Role::Rm, "cem1-A1b2C3d4").await,
+        PairingErrorMessage::NoValidPairingTokenOnPairingServer
+    );
 }
 
 #[tokio::test]
-async fn a_second_attempt_for_the_same_node_gets_service_unavailable() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
+async fn of_two_attempts_at_once_one_is_asked_to_come_back() {
+    let hub = home("cem-1", Role::Cem).await;
+    let (one, two) = (
+        pairing(&hub.base, "rm-1", Role::Rm),
+        pairing(&hub.base, "rm-2", Role::Rm),
     );
-
-    // Two attempts at once against the same node. One must be told to come back — and
-    // with `503`, which is "try again soon", not a failure.
-    let code = || PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap();
-    let first_client = rm_client(&harness.base_url);
-    let second_client = Pairing::lan(
-        &harness.base_url,
-        node("rm-2", Role::Rm, "Another charger"),
-        endpoint_description(Deployment::Lan),
-    )
-    .unwrap();
-    let (first, second) = tokio::join!(
-        first_client.run(code(), Timestamp::now()),
-        second_client.run(code(), Timestamp::now())
+    let (one, two) = tokio::join!(
+        one.run(code("cem1-A1b2C3d4")),
+        two.run(code("cem1-A1b2C3d4"))
     );
-
-    let outcomes = [&first, &second];
-    let busy = outcomes
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                Err(s2_kit::connect::client::Error::Http { status, .. }) if status.is_busy()
-            )
-        })
-        .count();
-    assert_eq!(
-        busy, 1,
-        "exactly one attempt should be rate-limited:\n{first:?}\n{second:?}"
+    let (Ok(_), Err(busy)) = (if one.is_ok() { (one, two) } else { (two, one) }) else {
+        panic!("one of them pairs, and only one");
+    };
+    assert!(
+        matches!(busy, Error::Http { status, .. } if status.0 == 503),
+        "{busy}"
     );
-    assert_eq!(
-        outcomes.iter().filter(|r| r.is_ok()).count(),
-        1,
-        "and exactly one should succeed"
-    );
-
-    // The refused one is marked retryable, so a client knows to come back.
-    for outcome in outcomes {
-        if let Err(e) = outcome {
-            assert!(e.is_transient(), "a 503 must read as transient: {e:?}");
-        }
-    }
-
-    let _ = harness.shutdown.send(());
+    assert!(busy.is_transient());
 }
 
 #[tokio::test]
-async fn a_wan_router_does_not_serve_the_lan_only_routes_at_all() {
-    // The unauthenticated operations must be impossible to expose by accident. A WAN
-    // endpoint uses `router`, and `S2C` says it "**cannot** implement these operations"
-    // and should answer 404 — which an absent route does for free.
-    let identity = SelfSignedEndpoint::generate(["localhost".into()]).unwrap();
-    let config = identity.server_config().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let store = Memory::new();
-    store.add_node(node("cem-1", Role::Cem, "Home hub"), None);
-    let endpoint = Endpoint::new(
-        Arc::new(PairingService::wan(
-            store.clone(),
-            endpoint_description(Deployment::Wan),
-            "localhost",
-        )),
-        Arc::new(SessionService::new(
-            store,
-            format!("wss://localhost:{port}/s2"),
-        )),
-    );
-    // `router`, not `lan_router`.
-    let app = router(endpoint);
-    let (shutdown, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = serve(listener, config, app, async {
-            let _ = rx.await;
+async fn the_pairing_budget_is_read_from_the_clock_at_each_step() {
+    static CALLS: AtomicBool = AtomicBool::new(false);
+    let hub = home("cem-1", Role::Cem).await;
+    let result = pairing(&hub.base, "rm-1", Role::Rm)
+        .with_clock(|| {
+            let late = i64::from(CALLS.swap(true, SeqCst)) * 16;
+            Timestamp::from_unix(1_700_000_000 + late, 0)
         })
+        .run(code("cem1-A1b2C3d4"))
         .await;
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(matches!(
+        result,
+        Err(Error::Protocol(ConnectError::Expired { .. }))
+    ));
+}
 
-    let base = format!("https://localhost:{port}/");
-    let client = s2_kit::connect::client::LanClient::new(&base).unwrap();
-    for outcome in [client.endpoint().await.err(), client.nodes().await.err()] {
-        let Some(s2_kit::connect::client::Error::Http { status, .. }) = outcome else {
-            panic!("a WAN endpoint must not serve the LAN-only routes");
-        };
-        assert_eq!(
-            status.0, 404,
-            "and 404 is what the specification recommends"
+/// `S2C §Invalid interactions`: "The only exception is receiving the same request twice."
+/// And `S2C §Versioning of OpenAPI files`: "adding items to certain lists of enums … is
+/// considered backwards compatible".
+#[tokio::test]
+async fn a_client_may_repeat_itself_and_offer_what_does_not_exist_yet() {
+    let hub = home("cem-1", Role::Cem).await;
+    let http = raw();
+    let post = async |operation: &str, bearer: &str, body: serde_json::Value| {
+        http.post(format!("{}v1/{operation}", hub.base))
+            .bearer_auth(bearer)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let mut machine = PairingClient::new(node("rm-1", Role::Rm), in_lan(), code("cem1-A1b2C3d4"));
+    let mut request = serde_json::to_value(machine.request_pairing(&[5; 32]).unwrap()).unwrap();
+    request["supportedCommunicationProtocols"] = serde_json::json!(["MQTT", "WebSocket"]);
+    request["supportedHmacHashingAlgorithms"] = serde_json::json!(["SHA512", "SHA256"]);
+    let accepted: PairingAccepted = post("requestPairing", "x", request)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let bearer = accepted.pairing_attempt_id.as_str().to_string();
+    let binding = hub.identity.leaf.binding();
+    machine
+        .accept(accepted, &binding, Deployment::Lan, Timestamp::now())
+        .unwrap();
+    let ask = serde_json::to_value(machine.request_connection_details().unwrap()).unwrap();
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let answer = post("requestConnectionDetails", &bearer, ask.clone()).await;
+        tokens.push(
+            answer
+                .json::<ConnectionDetails>()
+                .await
+                .unwrap()
+                .access_token,
         );
     }
+    assert!(tokens[0].verify(&tokens[1]));
 
-    let _ = shutdown.send(());
-}
-
-/// `S2C §Long-polling`, which exists for the one node nobody can dial.
-///
-/// Two things worth proving: a queued instruction wakes a request that is already waiting,
-/// and a request with nothing to say comes back empty rather than failing.
-#[tokio::test]
-async fn a_node_with_no_server_is_told_what_to_do_by_long_polling() {
-    let harness = start().await;
-    let client = s2_kit::connect::client::LanClient::new(&harness.base_url).unwrap();
-    let rm = NodeId::parse("rm-1").unwrap();
-    let mine = vec![WaitForPairing {
-        client_node_id: rm,
-        client_node_description: Some(node("rm-1", Role::Rm, "Charger 9000")),
-        client_endpoint_description: Some(endpoint_description(Deployment::Lan)),
-        error_message: None,
-    }];
-
-    // A poll that arrives before the queue has anything waits, and is woken the moment
-    // the endpoint has something to say — not at the end of its twenty-five seconds.
-    let endpoint = harness.endpoint.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        endpoint.instruct_waiting_node(rm, WaitAction::RequestPairing);
-    });
-    let started = std::time::Instant::now();
-    let instructions = client
-        .wait_for_pairing(&mine)
-        .await
-        .expect("the long poll must answer");
-    assert_eq!(instructions.len(), 1);
-    assert_eq!(instructions[0].client_node_id, rm);
-    assert_eq!(instructions[0].action, WaitAction::RequestPairing);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "a queued instruction must wake the held request, not wait out the hold"
-    );
-
-    // The endpoint learned what the node is, which is what a user interface lists.
-    let waiting = harness.endpoint.waiting_nodes();
-    assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].0, rm);
-    assert_eq!(
-        waiting[0]
-            .1
-            .description
-            .as_ref()
-            .map(|d| d.model_name.as_str()),
-        Some("Charger 9000")
-    );
-
-    // An instruction is handed out once: the next poll has nothing left to say.
-    let endpoint = harness.endpoint.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        // Wake the held request with an instruction for a node this client did not ask
-        // about, so the answer is genuinely empty rather than merely early.
-        endpoint.instruct_waiting_node(NodeId::parse("rm-2").unwrap(), WaitAction::PreparePairing);
-    });
-    let again = client
-        .wait_for_pairing(&mine)
-        .await
-        .expect("an empty answer is still an answer");
-    assert!(again.is_empty(), "{again:?}");
-
-    let _ = harness.shutdown.send(());
-}
-
-/// What an unauthenticated caller can make an endpoint allocate.
-///
-/// `requestPairing` and `waitForPairing` carry no bearer, and a subnet contains whatever
-/// is plugged into it. Both things a caller chooses the size of are bounded: the request
-/// body, and the nodes the long-polling table remembers.
-#[tokio::test]
-async fn an_unauthenticated_caller_cannot_make_the_endpoint_grow() {
-    let harness = start().await;
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-
-    // A body past the cap is refused before anything parses it.
-    let huge = "x".repeat(s2_kit::connect::server::MAX_BODY_BYTES + 1024);
-    let response = client
-        .post(format!("{}requestPairing", harness.base_url))
-        .header("content-type", "application/json")
-        .body(huge)
-        .send()
-        .await
-        .expect("the server must answer rather than die");
-    assert!(
-        response.status().is_client_error(),
-        "got {}",
-        response.status()
-    );
-
-    // And a long poll naming more nodes than any honest client has does not fill the
-    // table: the endpoint answers, and remembers a bounded number of them.
-    let lan = s2_kit::connect::client::LanClient::new(&harness.base_url).unwrap();
-    // Six batches of the per-poll maximum is comfortably past the table's own cap.
-    let per_poll = Endpoint::MAX_NODES_PER_POLL;
-    for batch in 0..12u32 {
-        let nodes: Vec<WaitForPairing> = (0..per_poll)
-            .map(|i| WaitForPairing {
-                client_node_id: NodeId::parse(&format!("flood-{batch}-{i}")).unwrap(),
-                client_node_description: None,
-                client_endpoint_description: None,
-                error_message: None,
-            })
-            .collect();
-        // Nothing is queued for any of them, so each poll returns empty after its hold —
-        // which is why the wake-up below exists rather than a four-batch wait.
-        let endpoint = harness.endpoint.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            endpoint.instruct_waiting_node(
-                NodeId::parse("nobody").unwrap(),
-                WaitAction::PreparePairing,
-            );
-        });
-        let answer = lan.wait_for_pairing(&nodes).await.expect("an answer");
-        assert!(answer.is_empty());
+    let done = serde_json::json!({ "success": true });
+    hub.disk.full.store(true, SeqCst);
+    let failed = post("finalizePairing", &bearer, done.clone()).await;
+    assert_eq!(failed.status(), 500);
+    hub.disk.full.store(false, SeqCst);
+    for _ in 0..2 {
+        let answer = post("finalizePairing", &bearer, done.clone()).await;
+        assert_eq!(answer.status(), 204);
     }
-    let waiting = harness.endpoint.waiting_nodes().len();
-    assert_eq!(
-        waiting,
-        Endpoint::MAX_WAITING_NODES,
-        "the long-polling table must stop at its cap, not grow past it"
-    );
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn the_lan_only_routes_describe_the_endpoint_to_a_user() {
-    let harness = start().await;
-    let client = s2_kit::connect::client::LanClient::new(&harness.base_url).unwrap();
-
-    let description = client
-        .endpoint()
-        .await
-        .expect("the endpoint describes itself");
-    assert_eq!(description.name.as_deref(), Some("Acme home hub"));
-    assert_eq!(description.deployment, Some(Deployment::Lan));
-
-    let nodes = client.nodes().await.expect("the node list");
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes[0].model_name, "Home hub");
-    assert_eq!(nodes[0].role, Role::Cem);
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn unpairing_makes_the_tokens_stop_working() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-
-    let mut session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &paired.policy(),
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .unwrap();
-    session
-        .initiate(Timestamp::now())
-        .await
-        .expect("one session");
-
-    session.unpair().await.expect("unpairing");
-    assert!(
-        harness
-            .store
-            .paired(key(harness.cem_node, paired.pairing.local))
-            .is_none()
-    );
-    assert!(session.tokens().is_empty());
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn the_router_tracks_and_releases_pairing_attempts() {
-    // `requestPairing` carries no bearer, so the router remembers an attempt on behalf of
-    // anyone who can reach it. Expiry and sweeping are unit-tested in `server::routes`;
-    // what this checks is that the routes are actually wired to that bookkeeping — that
-    // an attempt is recorded when one starts and released when it finishes.
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    assert_eq!(harness.endpoint.live_attempts(), 0);
-
-    // One that completes is released at once: "Once the pairing process is finished
-    // (with or without success) the identifier can be discarded."
-    rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect("the pairing must complete");
-    assert_eq!(
-        harness.endpoint.live_attempts(),
-        0,
-        "a completed attempt is released immediately, not left to expire"
-    );
-
-    // The node's rate-limit slot frees one second after an attempt finishes; a second
-    // pairing any sooner would be answered `503`, which is the limit doing its job.
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-
-    // A client that fails at step 4 has already made the server record an attempt. It
-    // must hand that attempt back rather than leave it in flight: the rate limit is one
-    // attempt per node per second, and an attempt in flight occupies the slot for the
-    // whole fifteen-second budget, so every retry would be answered `503` for a quarter
-    // of a minute. `S2C` calls `finalizePairing { success: false }` a legitimate outcome
-    // for exactly this, and step 8 is reachable from a failure precisely because the
-    // client remembers the attempt id *before* it judges the server's answer.
-    rm_client(&harness.base_url)
-        .run(
-            PairingCode::parse("hub7-WRONGTOKEN", TokenKind::Static).unwrap(),
-            Timestamp::now(),
-        )
-        .await
-        .expect_err("a wrong token cannot pair");
-    assert_eq!(
-        harness.endpoint.live_attempts(),
-        0,
-        "a client that gives up releases the attempt it started"
-    );
-
-    // Which leaves the sweep for the case it is actually for (erratum E23): a client that
-    // vanishes without saying anything at all. Nothing here can make a well-behaved
-    // client do that, so expiry is unit-tested in `server::routes`; what matters e2e is
-    // that the ordinary failure path no longer *needs* the sweep.
-
-    let _ = harness.shutdown.send(());
-}
-
-#[tokio::test]
-async fn a_session_must_not_run_under_the_pairing_tls_policy() {
-    // The type system cannot stop someone passing it, so the constructor does.
-    let refused = Session::new(
-        "https://localhost/v1/",
-        &s2_kit::connect::tls::TlsPolicy::LanPairingOnly,
-        NodeId::parse("rm-1").unwrap(),
-        NodeId::parse("cem-1").unwrap(),
-        TokenStore::default(),
-    );
-    assert!(
-        refused.is_err(),
-        "an unauthenticated session must be refused"
-    );
+    assert_eq!(hub.events.lock().unwrap().len(), 1, "stored once");
 }
 
 #[tokio::test]
 async fn plain_http_is_refused_before_anything_is_sent() {
-    let refused = Pairing::lan(
-        "http://localhost/v1/",
-        node("rm-1", Role::Rm, "Charger"),
-        endpoint_description(Deployment::Lan),
-    );
-    assert!(refused.is_err(), "S2 Connect is HTTPS only");
+    let refused = Pairing::lan("http://localhost/", node("rm-1", Role::Rm), in_lan());
+    assert!(matches!(refused, Err(Error::Url(_))));
 }
 
-/// A pairing server is *not authenticated* while pairing, so whatever answers may lie
-/// about its size too.
-///
-/// `TlsPolicy::LanPairingOnly` means the four pairing requests are answered by whatever is
-/// on the other end of the socket — on a LAN, by anything that got there first. The server
-/// side has always bounded what an unauthenticated *client* may send (`MAX_BODY_BYTES`);
-/// nothing bounded what an unauthenticated *server* may answer, and `Response::text()`
-/// reads whatever arrives. A constrained Resource Manager is exactly the peer that cannot
-/// afford that.
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
-async fn an_endpoint_cannot_answer_a_pairing_request_with_a_gigabyte() {
-    use axum::routing::{get, post};
+async fn a_token_opens_one_websocket_and_only_against_the_pinned_ca() {
+    let (hub, mut session) = paired().await;
+    let credentials = session.initiate(stored).await.unwrap();
+    assert_eq!(credentials.profile, Some(WireProfile::V1_0_0));
+    let (url, bearer) = (
+        credentials.websocket_url.as_str(),
+        credentials.websocket_token.as_str(),
+    );
+    for refused in [
+        // The public PKI does not know this CA, and pairing's policy knows nobody.
+        WebSocket::connect(url, Some(bearer)).await,
+        WebSocket::connect_with_policy(url, Some(bearer), &TlsPolicy::LanPairingOnly).await,
+        WebSocket::connect_with_policy(url, None, &session.policy()).await,
+        WebSocket::connect_with_policy(url, Some("guess"), &session.policy()).await,
+    ] {
+        assert!(refused.is_err());
+    }
+    let policy = session.policy();
+    let open = || WebSocket::connect_with_policy(url, Some(bearer), &policy);
+    let first = open().await.unwrap();
+    assert!(open().await.is_err(), "\"valid for a single connection\"");
+    let (mut driver, mut rm) = speak(first).await;
+    assert_eq!(hub.endpoint.live_sessions(), [hub_key()]);
 
-    let identity = SelfSignedEndpoint::generate(["localhost".into()]).unwrap();
-    let config = identity.server_config().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let base_url = format!("https://localhost:{port}/");
+    // The peer comes back, so the connection it lost is over.
+    speak(dial(&mut session).await).await;
+    assert!(closes(&mut driver, &mut rm).await);
+}
 
-    // A "server" that answers every S2 Connect path with a body far past the cap. Valid
-    // JSON, 200 OK, and four megabytes of it.
-    let flood = || async {
-        let filler = "x".repeat(4 * 1024 * 1024);
-        axum::Json(serde_json::json!({ "pairingAttemptId": filler }))
-    };
-    // The version index first: it is the first thing a client reads, so it is the first
-    // thing a hostile endpoint gets to flood.
-    let app = axum::Router::new()
-        .route("/", get(flood))
-        .route("/v1/requestPairing", post(flood))
-        .route("/v1/nodes", get(flood));
-    let (shutdown, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = serve(listener, config, app, async {
-            let _ = rx.await;
+/// The new token must be on disk before the server hears it was received.
+#[tokio::test]
+async fn a_crash_at_any_point_of_an_initiation_leaves_a_record_that_works() {
+    let (_hub, mut session) = paired().await;
+    let mut disk = serde_json::to_string(session.peer()).unwrap();
+
+    // Before the confirmation is sent: written, and then the power goes.
+    let result = session
+        .initiate(|peer| {
+            disk = serde_json::to_string(peer).unwrap();
+            Err("power cut")
         })
         .await;
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(matches!(&result, Err(e @ Error::Store(_)) if e.is_transient()));
+    let mut session = Session::new(serde_json::from_str(&disk).unwrap()).unwrap();
 
-    let code = PairingCode::parse("A1b2C3d4", TokenKind::Static).unwrap();
-    let client = Pairing::lan(
-        &base_url,
-        node("rm-1", Role::Rm, "Charger 9000"),
-        endpoint_description(Deployment::Lan),
-    )
-    .unwrap();
-    let error = client
-        .run(code, Timestamp::now())
+    // After it is sent, and before the old token is dropped.
+    let mut writes = 0;
+    session
+        .initiate(|peer| {
+            writes += 1;
+            if writes == 1 {
+                disk = serde_json::to_string(peer).unwrap();
+                Ok(())
+            } else {
+                Err("power cut")
+            }
+        })
         .await
-        .expect_err("four megabytes is not an S2 Connect body");
-    assert!(
-        matches!(
-            error,
-            s2_kit::connect::client::Error::ResponseTooLarge { .. }
-        ),
-        "expected the size cap to fire, got {error:?}"
-    );
-    // And it is not reported as something worth retrying: the endpoint will answer the
-    // same way next time.
-    assert!(!error.is_transient());
-
-    let _ = shutdown.send(());
+        .unwrap();
+    assert_eq!(writes, 2);
+    let mut session = Session::new(serde_json::from_str(&disk).unwrap()).unwrap();
+    session.initiate(stored).await.unwrap();
+    assert_eq!(session.peer().tokens.len(), 1);
 }
 
-/// A pairing that fails must release the server's attempt, not sit on it.
-///
-/// The rate limit is one attempt per node per second, and an attempt *in flight* occupies
-/// that slot for the whole fifteen-second budget. So a client that gives up — a wrong
-/// code, a challenge that did not verify, a user who cancelled — and does not say so leaves
-/// the device refusing every retry with `503` for a quarter of a minute. `S2C` calls
-/// `finalizePairing { success: false }` a legitimate outcome precisely for this, and the
-/// driver had the method and never called it.
+/// `S2C §6`: a server that cannot store the token "must not accept the session and responds
+/// with an error code 500".
 #[tokio::test]
-async fn a_failed_pairing_releases_the_attempt_instead_of_holding_it() {
-    let harness = start().await;
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
+async fn a_server_that_cannot_store_a_token_keeps_the_old_one() {
+    let (hub, mut session) = paired().await;
+    hub.disk.full.store(true, SeqCst);
+    let error = session.initiate(stored).await.unwrap_err();
+    assert!(matches!(&error, Error::Http { status, .. } if status.0 == 500));
+    assert!(error.is_transient());
+    hub.disk.full.store(false, SeqCst);
 
-    // The wrong token: `requestPairing` is answered (the server does not know yet), and
-    // the client then fails to verify the server's response in step 4.
-    let wrong = PairingCode::parse("hub7-WRONGTOKEN", TokenKind::Static).unwrap();
-    let failed = rm_client(&harness.base_url)
-        .run(wrong, Timestamp::now())
-        .await;
-    assert!(failed.is_err(), "the wrong token must not pair");
-
-    // The mandatory one-second delay still applies — that is the specification's own
-    // brute-force mitigation and it is not what this test is about. What must *not*
-    // happen is the attempt still being in flight, which would be `503` rather than a
-    // fresh attempt.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-
-    let good = PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap();
-    let paired = rm_client(&harness.base_url)
-        .run(good, Timestamp::now())
-        .await;
-    assert!(
-        paired.is_ok(),
-        "the next attempt must not be blocked by the abandoned one: {paired:?}"
-    );
-
-    let _ = harness.shutdown.send(());
+    // The grant is stored, and the confirmation is not.
+    let disk = hub.disk.clone();
+    let error = session
+        .initiate(|_| {
+            disk.full.store(true, SeqCst);
+            Ok::<_, BoxError>(())
+        })
+        .await
+        .unwrap_err();
+    assert!(error.is_transient(), "{error}");
+    hub.disk.full.store(false, SeqCst);
+    session.initiate(stored).await.unwrap();
 }
 
-/// Pair as one Resource Manager, and come back with a session client for it.
-async fn pair_rm(harness: &Harness, id: &str) -> (s2_kit::connect::client::Paired, Session) {
-    harness.store.open_for_pairing(
-        harness.cem_node,
-        PairingToken::parse("A1b2C3d4", TokenKind::Static).unwrap(),
-    );
-    let paired = Pairing::lan(
-        &harness.base_url,
-        node(id, Role::Rm, "Charger 9000"),
-        endpoint_description(Deployment::Lan),
-    )
-    .unwrap()
-    .run(
-        PairingCode::parse("hub7-A1b2C3d4", TokenKind::Static).unwrap(),
-        Timestamp::now(),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{id} must pair: {e}"));
-    let session = Session::new(
-        &paired.pairing.details.initiate_session_url,
-        &paired.policy(),
-        paired.pairing.local,
-        paired.pairing.remote.id,
-        TokenStore::new(paired.pairing.details.access_token.clone()),
-    )
-    .unwrap();
-    (paired, session)
-}
-
-/// `S2C §8A`: "The server **must** generate an access token for the HTTPS client … by a
-/// cryptographically secure pseudorandom number generator." One token for everyone would
-/// let any paired client open a session as any other.
+/// The CA survives a restart, and so do the pairings; the leaf certificate need not.
 #[tokio::test]
-async fn every_pairing_gets_its_own_access_token_and_cannot_use_anothers() {
-    let harness = start().await;
-    let (first, _) = pair_rm(&harness, "rm-1").await;
-    // The per-node rate limit is real, and `finalizePairing` starts its second.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let (second, _) = pair_rm(&harness, "rm-2").await;
+async fn an_endpoint_that_restarts_is_still_trusted() {
+    let hub = home("cem-1", Role::Cem).await;
+    let (ca, disk) = (LanCa::generate().unwrap(), hub.disk.clone());
+    let before = home_with(disk.clone(), &ca, Limits::default()).await;
+    let made = pairing(&before.base, "rm-1", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
+        .await
+        .unwrap();
+    let mut peer = made.peer().unwrap();
+    let old_leaf = before.identity.leaf;
+    before.stop().await;
 
-    let (a, b) = (
-        &first.pairing.details.access_token,
-        &second.pairing.details.access_token,
-    );
-    assert!(!a.verify(b), "two pairings, two access tokens");
+    let ca = LanCa::from_pem(&ca.to_pem()).unwrap();
+    let after = home_with(disk, &ca, Limits::default()).await;
+    assert_ne!(after.identity.leaf, old_leaf);
+    peer.initiate_session_url.clone_from(&after.base);
+    let mut session = Session::new(peer.clone()).unwrap();
+    speak(dial(&mut session).await).await;
 
-    // rm-1's token presented as rm-2 is refused: the token belongs to a pairing, not to
-    // the endpoint.
-    let mut impostor = Session::new(
-        &first.pairing.details.initiate_session_url,
-        &first.policy(),
-        second.pairing.local,
-        second.pairing.remote.id,
-        TokenStore::new(a.clone()),
-    )
-    .unwrap();
-    assert!(impostor.initiate(Timestamp::now()).await.is_err());
-
-    // Both pairings are stored side by side under the same CEM.
-    let mut pairings = harness.store.pairings_of(harness.cem_node);
-    pairings.sort();
-    assert_eq!(pairings.len(), 2);
-
-    let _ = harness.shutdown.send(());
+    // Another CA with the same name is another endpoint.
+    peer.pin = Some(LanCa::generate().unwrap().fingerprint());
+    let mut session = Session::new(peer).unwrap();
+    assert!(matches!(
+        session.initiate(stored).await,
+        Err(Error::Transport { .. })
+    ));
 }
+
+#[tokio::test]
+async fn an_endpoint_that_is_away_costs_nothing_but_time() {
+    let (hub, mut session) = paired().await;
+    hub.stop().await;
+    for _ in 0..2 {
+        let error = session.initiate(stored).await.unwrap_err();
+        assert!(error.is_transient(), "{error}");
+        assert!(session.unpair().await.is_err());
+        assert_eq!(session.peer().tokens.len(), 1);
+    }
+}
+
+/// One access token for each pairing: any paired client could otherwise pose as another.
+#[tokio::test]
+async fn a_token_works_for_its_own_pairing_only() {
+    let (hub, session) = paired().await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // The static code is printed on the hub, and still good.
+    let second = pairing(&hub.base, "rm-2", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
+        .await
+        .unwrap();
+    assert_eq!(hub.disk.pairings().unwrap().len(), 2);
+    let impostor = Peer {
+        tokens: session.peer().tokens.clone(),
+        ..second.peer().unwrap()
+    };
+    let error = Session::new(impostor).unwrap().initiate(stored).await;
+    assert!(error.unwrap_err().is_unpaired());
+}
+
+#[tokio::test]
+async fn a_node_says_what_it_is_now_when_it_connects() {
+    let (hub, session) = paired().await;
+    let mut updated = node("rm-1", Role::Rm);
+    updated.user_defined_name = Some("Garage".into());
+    let mut session = session.with_description(updated, in_lan());
+    let credentials = session.initiate(stored).await.unwrap();
+    let stored = hub.pairing("cem-1", "rm-1").unwrap();
+    assert_eq!(stored.remote.user_defined_name.as_deref(), Some("Garage"));
+    assert_eq!(credentials.server_node_description.unwrap().id, id("cem-1"));
+}
+
+// ---------------------------------------------------------------------------
+// Unpairing
+// ---------------------------------------------------------------------------
 
 /// `S2C §Termination`: "After two nodes have unpaired, the S2 WebSocket connection
-/// **MUST** be terminated immediately." And `S2C §Unpairing by the communication server`:
-/// "The next … initiateSession HTTPS API request **must** fail with the `No longer paired`
-/// response."
+/// **MUST** be terminated immediately."
 #[tokio::test]
-async fn unpairing_from_the_server_ends_the_live_session_and_says_so_next_time() {
-    let harness = start().await;
-    let (paired, mut session) = pair_rm(&harness, "rm-1").await;
-    let credentials = session.initiate(Timestamp::now()).await.unwrap();
-    let socket = s2_kit::io::WebSocket::connect_with_policy(
-        &credentials.websocket_url,
-        Some(credentials.websocket_token.as_str()),
-        &paired.policy(),
-    )
-    .await
-    .expect("the session opens");
+async fn a_client_that_unpairs_ends_its_connection() {
+    let (hub, mut session) = paired().await;
+    let (mut driver, mut rm) = speak(dial(&mut session).await).await;
+    session.unpair().await.unwrap();
+    assert!(closes(&mut driver, &mut rm).await);
+    assert!(session.peer().tokens.is_empty());
+    assert!(hub.pairing("cem-1", "rm-1").is_none());
+    assert!(matches!(
+        hub.events.lock().unwrap().last(),
+        Some(Event::Unpaired(key)) if *key == hub_key()
+    ));
+    let error = session.initiate(stored).await.unwrap_err();
+    assert!(error.is_unpaired());
+}
 
-    let mut rm = RmSession::new(
-        RmConfig::default().pre_negotiated(s2_kit::types::WireProfile::V1_0_0),
-        s2_kit::testing::battery_details(),
-    );
-    rm.open(Timestamp::now());
-    let mut driver = Driver::new(socket);
-    let pairing = key(harness.cem_node, paired.pairing.local);
-    // Until the server has registered the socket, there is nothing to end.
-    for _ in 0..50 {
-        if harness.endpoint.session().live_sessions(pairing) == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+/// `S2C §Unpairing by the communication server`: "first it **must** remove all security
+/// information", and the next `initiateSession` "**must** fail with the `No longer paired`
+/// response".
+#[tokio::test]
+async fn a_server_that_unpairs_ends_the_connection_and_says_so() {
+    let (hub, mut session) = paired().await;
+    let (mut driver, mut rm) = speak(dial(&mut session).await).await;
+    assert!(hub.endpoint.unpair(hub_key()).unwrap().is_none());
+    assert!(closes(&mut driver, &mut rm).await);
+    assert!(hub.endpoint.live_sessions().is_empty());
+    let stored_pairing = hub.pairing("cem-1", "rm-1").unwrap();
+    assert!(matches!(stored_pairing.access, Access::Revoked));
+
+    let record = session.peer().clone();
+    // However often it is asked: the first answer may be lost.
+    for _ in 0..2 {
+        let mut session = Session::new(record.clone()).unwrap();
+        let error = session.initiate(stored).await.unwrap_err();
+        assert!(error.is_unpaired() && !error.is_transient());
+        assert!(session.peer().tokens.is_empty());
     }
-    assert_eq!(harness.endpoint.session().live_sessions(pairing), 1);
+}
 
-    harness.endpoint.session().unpair_remote(pairing);
-
-    // The RM sees its transport close, promptly.
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let _ = driver.step(&mut rm).await;
-            if rm.state().is_closed() {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(closed.is_ok(), "the WebSocket was not terminated");
-
-    // And the next initiation is told, by name, that the pairing is gone.
-    let error = session
-        .initiate(Timestamp::now())
+/// Whatever comes first, no connection outlives its pairing.
+#[tokio::test]
+async fn unpairing_and_connecting_at_once_leaves_no_connection() {
+    let (hub, mut session) = paired().await;
+    let first = session.initiate(stored).await.unwrap();
+    let live = hub
+        .endpoint
+        .accept_connection(first.websocket_token.as_str())
+        .unwrap();
+    let unused = session.initiate(stored).await.unwrap();
+    hub.endpoint.unpair(hub_key()).unwrap();
+    assert!(
+        hub.endpoint
+            .accept_connection(unused.websocket_token.as_str())
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(1), live.ended())
         .await
-        .expect_err("a revoked pairing does not open sessions");
-    assert!(
-        matches!(
-            &error,
-            s2_kit::connect::client::Error::Protocol(ConnectError::SessionRefused(refused))
-                if refused.error_message == SessionErrorMessage::NoLongerPaired
-        ),
-        "{error:?}"
-    );
-    assert!(
-        session.tokens().is_empty(),
-        "\"Do not retry\": the tokens are dropped"
-    );
-    assert!(
-        harness.store.paired(pairing).is_none(),
-        "told once, then forgotten"
-    );
+        .expect("ended");
 
-    let _ = harness.shutdown.send(());
+    // The host may also remove the record itself.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let made = pairing(&hub.base, "rm-1", Role::Rm)
+        .run(code("cem1-A1b2C3d4"))
+        .await
+        .unwrap();
+    let mut session = Session::new(made.peer().unwrap()).unwrap();
+    let credentials = session.initiate(stored).await.unwrap();
+    hub.disk.remove(hub_key()).unwrap();
+    assert!(
+        hub.endpoint
+            .accept_connection(credentials.websocket_token.as_str())
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The LAN operations
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_lan_endpoint_describes_itself_and_a_wan_one_does_not() {
+    let hub = home("cem-1", Role::Cem).await;
+    let client = LanClient::new(&hub.base).unwrap();
+    assert_eq!(client.endpoint().await.unwrap(), in_lan());
+    assert_eq!(client.nodes().await.unwrap(), [node("cem-1", Role::Cem)]);
+    let prepare = PreparePairing {
+        client_node_description: node("rm-1", Role::Rm),
+        client_endpoint_description: in_lan(),
+        server_node_id: id("cem-1"),
+    };
+    client.prepare_pairing(&prepare).await.unwrap();
+    assert!(matches!(
+        &hub.events.lock().unwrap()[..],
+        [Event::PreparePairing(heard)] if *heard == prepare
+    ));
+
+    let identity = LanCa::generate().unwrap().issue(["localhost"]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = Endpoint::wan(
+        hub.disk.clone(),
+        EndpointDescription::default(),
+        "localhost",
+    );
+    let config = identity.server_config().unwrap();
+    let app = router(Arc::new(endpoint));
+    tokio::spawn(serve(listener, config, app, core::future::pending()));
+    let client = LanClient::new(&format!("https://localhost:{port}/")).unwrap();
+    for error in [
+        client.endpoint().await.unwrap_err(),
+        client.nodes().await.unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Http { status, .. } if status.0 == 404));
+    }
+}
+
+fn waiting(name: &str) -> WaitForPairing {
+    WaitForPairing {
+        client_node_id: id(name),
+        client_node_description: None,
+        client_endpoint_description: None,
+        error_message: None,
+    }
 }
 
 #[tokio::test]
-async fn the_version_index_is_served_where_the_base_url_points() {
-    // `S2C §Versioning of OpenAPI files`: the server "**must** always … serve an index …
-    // which returns a JSON array containing the versions of the API that it supports".
-    // The pairing above already depends on it — the client reads it before its first
-    // operation — so this pins the body itself.
-    let harness = start().await;
-    let client = s2_kit::connect::client::LanClient::new(&harness.base_url).unwrap();
-    // Any operation forces the index read; `GET /v1/endpoint` is the cheapest.
-    let described = client
-        .endpoint()
+async fn a_node_without_a_server_is_told_what_to_do_by_long_polling() {
+    let hub = home("cem-1", Role::Cem).await;
+    let client = LanClient::new(&hub.base).unwrap();
+    let mut mine = waiting("rm-1");
+    mine.client_node_description = Some(node("rm-1", Role::Rm));
+    let tell = |name, action| {
+        let endpoint = hub.endpoint.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            endpoint.instruct_waiting_node(id(name), action);
+        });
+    };
+    tell("rm-1", WaitAction::RequestPairing);
+    let started = Instant::now();
+    let told = client.wait_for_pairing(&[mine.clone()]).await.unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].action, WaitAction::RequestPairing);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "not after the hold"
+    );
+    let known = hub.endpoint.waiting_nodes();
+    assert_eq!(known[0].1.description, Some(node("rm-1", Role::Rm)));
+
+    // Once. The next answer is empty: an instruction for another node ended the wait.
+    tell("rm-2", WaitAction::PreparePairing);
+    assert!(client.wait_for_pairing(&[mine]).await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Peers that do not mean well
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unauthenticated_caller_cannot_make_the_endpoint_grow() {
+    let hub = home("cem-1", Role::Cem).await;
+    let answer = raw()
+        .post(format!("{}v1/requestPairing", hub.base))
+        .header("content-type", "application/json")
+        .body("x".repeat(MAX_BODY_BYTES + 1))
+        .send()
+        .await;
+    // Refused with the body half sent, which some clients report as an error.
+    assert!(answer.is_err() || answer.unwrap().status() == 413);
+
+    let client = LanClient::new(&hub.base).unwrap();
+    let endpoint = hub.endpoint.clone();
+    let waking = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            endpoint.instruct_waiting_node(id("nobody"), WaitAction::PreparePairing);
+        }
+    });
+    let batches = Endpoint::MAX_WAITING_NODES / Endpoint::MAX_NODES_PER_POLL + 2;
+    for batch in 0..batches {
+        let nodes: Vec<_> = (0..Endpoint::MAX_NODES_PER_POLL)
+            .map(|i| waiting(&format!("flood-{batch}-{i}")))
+            .collect();
+        client.wait_for_pairing(&nodes).await.unwrap();
+    }
+    waking.abort();
+    assert_eq!(
+        hub.endpoint.waiting_nodes().len(),
+        Endpoint::MAX_WAITING_NODES
+    );
+}
+
+/// Whoever answers a pairing request is not authenticated yet either.
+#[tokio::test]
+async fn an_endpoint_cannot_answer_with_megabytes() {
+    let flood = || async { "x".repeat(4 * 1024 * 1024) };
+    let app = axum::Router::new().fallback(flood);
+    let identity = LanCa::generate().unwrap().issue(["localhost"]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = identity.server_config().unwrap();
+    tokio::spawn(serve(listener, config, app, core::future::pending()));
+    let error = pairing(&format!("https://localhost:{port}/"), "rm-1", Role::Rm)
+        .run(code("A1b2C3d4"))
         .await
-        .expect("index read, then the operation");
-    assert_eq!(described.deployment, Some(Deployment::Lan));
-    let _ = harness.shutdown.send(());
+        .unwrap_err();
+    assert!(matches!(error, Error::ResponseTooLarge { .. }), "{error}");
+    assert!(!error.is_transient());
+}
+
+async fn connect(port: u16) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let tls = TlsClient::new(&TlsPolicy::LanPairingOnly).unwrap();
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tokio_rustls::TlsConnector::from(tls.config())
+        .connect("localhost".try_into().unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+/// How long the server leaves a connection open, up to three seconds.
+async fn open_for(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Duration {
+    let started = Instant::now();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut answer)).await;
+    started.elapsed()
+}
+
+#[tokio::test]
+async fn connections_that_say_nothing_or_too_little_are_closed() {
+    let ms = Duration::from_millis;
+    let limits = Limits {
+        connections: 64,
+        connections_per_peer: 4,
+        handshake: ms(300),
+        idle: ms(300),
+        request: ms(300),
+        write: ms(300),
+    };
+    let quiet = home("cem-1", Role::Cem).await;
+    let hub = home_with(quiet.disk.clone(), &LanCa::generate().unwrap(), limits).await;
+    let request = "POST /v1/requestPairing HTTP/1.1\r\nhost: x\r\n\
+                   content-type: application/json\r\ncontent-length: 1000\r\n\r\n{";
+
+    let mut no_handshake = TcpStream::connect(("127.0.0.1", hub.port)).await.unwrap();
+    let mut no_request = connect(hub.port).await;
+    let mut no_body = connect(hub.port).await;
+    no_body.write_all(request.as_bytes()).await.unwrap();
+    let mut no_second_request = connect(hub.port).await;
+    let index = b"GET / HTTP/1.1\r\nhost: x\r\n\r\n";
+    no_second_request.write_all(index).await.unwrap();
+
+    // That is four from this address.
+    let mut fifth = TcpStream::connect(("127.0.0.1", hub.port)).await.unwrap();
+    assert!(open_for(&mut fifth).await < ms(200));
+
+    let opened = tokio::join!(
+        open_for(&mut no_handshake),
+        open_for(&mut no_request),
+        open_for(&mut no_body),
+        open_for(&mut no_second_request),
+    );
+    for open in [opened.0, opened.1, opened.2, opened.3] {
+        assert!(open < ms(1_500), "{opened:?}");
+    }
+    // Their places are free again.
+    connect(hub.port).await;
+}
+
+#[tokio::test]
+async fn shutting_down_ends_every_connection() {
+    let (hub, mut session) = paired().await;
+    let (mut driver, mut rm) = speak(dial(&mut session).await).await;
+    let mut idle = connect(hub.port).await;
+    let started = Instant::now();
+    hub.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(open_for(&mut idle).await < Duration::from_secs(1));
+    assert!(closes(&mut driver, &mut rm).await);
 }

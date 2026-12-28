@@ -1,7 +1,8 @@
 +++
 title = "NumberRange"
-description = "Specifies a numerical range."
+description = "Specifies a numerical range. NumberRange in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "NumberRange — S2 data model"
 generated = true
 +++
 

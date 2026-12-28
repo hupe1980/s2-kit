@@ -1,20 +1,16 @@
 +++
 title = "Data model"
-description = "Every type of the S2 data model — all 36 messages and their components — with the field-by-field descriptions from the standard's own documentation."
+description = "Every type of the S2 data model — all 36 messages and their components — field by field, with the descriptions from the standard's own documentation."
 weight = 30
 [extra]
+seo_title = "S2 data model: all messages and types"
 generated = true
 +++
 
-Generated from the S2 documentation project's `structured-documentation`, which
-         that project calls "the single source of truth for other places where the data
-         model is documented".
+From the S2 project's `structured-documentation`. Where the API documentation of this
+crate differs, the difference has a number in the [errata](@/docs/errata.md).
 
-         Where this crate's own API documentation differs from the text below, the
-         difference is deliberate and carries an `E` number in the
-         [errata](@/docs/errata.md).
-
-         | Type | Fields |
+| Type | Fields |
 |---|---|
 | [`Commodity`](@/reference/model/Commodity.md) | 4 |
 | [`CommodityQuantity`](@/reference/model/CommodityQuantity.md) | 10 |

@@ -4,59 +4,73 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{#- Every page needs its own title and description. A site where they are all the site
-    default is a site where search results are 83 identical rows, and where a link posted
-    in a chat says nothing about what was linked. `page` is set on pages, `section` on
-    sections, and neither on nothing. -#}
+{#- `page` is set on pages, `section` on sections, and neither elsewhere. -#}
 {%- set this = page | default(value=section) | default(value=false) -%}
 {%- set page_title = this.title | default(value=config.title) -%}
 {%- set page_desc = this.description | default(value=config.description) -%}
+{%- set extra = this.extra | default(value=false) -%}
+{%- set head_title = extra.seo_title | default(value=page_title) -%}
 {%- set page_url = this.permalink | default(value=config.base_url) -%}
 {%- set is_home = page_url == config.base_url ~ "/" or page_url == config.base_url -%}
 
-<title>{% if is_home %}{{ config.title }} — {{ config.extra.tagline }}{% else %}{{ page_title }} · {{ config.title }}{% endif %}</title>
+<title>{% if is_home %}{{ config.title }} — {{ config.extra.tagline }}{% else %}{{ head_title }} · {{ config.title }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
 <link rel="canonical" href="{{ page_url | safe }}">
 
-<meta property="og:type" content="website">
+<meta property="og:type" content="{% if is_home %}website{% else %}article{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{{ page_title }}">
+<meta property="og:title" content="{{ head_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ page_url | safe }}">
 <meta property="og:locale" content="en">
-{# No social image to point at, so the small card is the honest one. #}
 <meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="{{ page_title }}">
+<meta name="twitter:title" content="{{ head_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 
 <meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="color-scheme" content="light dark">
 
+<link rel="stylesheet" href="{{ get_url(path='giallo-light.css', trailing_slash=false) | safe }}" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="{{ get_url(path='giallo-dark.css', trailing_slash=false) | safe }}" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="{{ get_url(path='main.css', trailing_slash=false) | safe }}">
-{%- if config.generate_feeds %}
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml', trailing_slash=false) | safe }}">
-{%- endif %}
 
-{# Structured data: what this page is, in the vocabulary a search engine parses. #}
+<link rel="alternate" type="text/plain" title="llms.txt" href="{{ get_url(path='llms.txt', trailing_slash=false) | safe }}">
+
+{% block structured_data %}
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
-  "@type": "SoftwareSourceCode",
-  "name": "{{ config.title }}",
-  "description": "{{ config.description }}",
-  "url": "{{ config.base_url | safe }}",
-  "codeRepository": "{{ config.extra.repository }}",
-  "programmingLanguage": "Rust",
-  "license": "https://spdx.org/licenses/Apache-2.0.html",
-  "author": { "@type": "Person", "name": "{{ config.author }}" },
-  "about": {
-    "@type": "Thing",
-    "name": "S2 energy flexibility standard (EN 50491-12-2)",
-    "url": "{{ config.extra.standard }}"
-  }
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": {{ head_title | json_encode | safe }},
+      "description": {{ page_desc | json_encode | safe }},
+      "url": {{ page_url | json_encode | safe }},
+      "inLanguage": "en",
+      "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} },
+      "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": "{{ config.base_url | safe }}/" },
+      "about": { "@type": "Thing", "name": "S2 energy flexibility standard (EN 50491-12-2)", "url": "{{ config.extra.standard | safe }}" }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": {{ config.title | json_encode | safe }}, "item": "{{ config.base_url | safe }}/" }
+        {%- set position = 2 %}
+        {%- for path in this.ancestors | default(value=[]) %}
+        {%- if not loop.first %}
+        {%- set parent = get_section(path=path) %}
+        , { "@type": "ListItem", "position": {{ loop.index }}, "name": {{ parent.title | json_encode | safe }}, "item": {{ parent.permalink | json_encode | safe }} }
+        {%- set_global position = loop.index + 1 %}
+        {%- endif %}
+        {%- endfor %}
+        , { "@type": "ListItem", "position": {{ position }}, "name": {{ page_title | json_encode | safe }}, "item": {{ page_url | json_encode | safe }} }
+      ]
+    }
+  ]
 }
 </script>
+{% endblock structured_data %}
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>

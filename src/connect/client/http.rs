@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::connect::proto::ConnectError;
-use crate::connect::tls::{TlsClient, TlsPolicy};
+use crate::connect::proto::{ConnectError, SessionErrorMessage};
+use crate::connect::tls::TlsClient;
 
 /// What an S2 Connect endpoint answered.
 ///
@@ -39,10 +39,10 @@ impl Status {
         self.0 == 403
     }
 
-    /// `503` — the server is rate-limiting; `S2C` says "try again soon".
+    /// `503`, "try again soon", or `429`, which deployed servers answer instead.
     #[must_use]
     pub const fn is_busy(self) -> bool {
-        self.0 == 503
+        matches!(self.0, 429 | 503)
     }
 }
 
@@ -51,6 +51,9 @@ impl core::fmt::Display for Status {
         write!(f, "{}", self.0)
     }
 }
+
+/// Any error, as what a host's own storage fails with.
+pub type BoxError = Box<dyn core::error::Error + Send + Sync>;
 
 /// Anything that can go wrong talking to an S2 Connect endpoint.
 #[derive(Debug, thiserror::Error)]
@@ -68,7 +71,7 @@ pub enum Error {
         /// Which operation.
         operation: &'static str,
         /// Why.
-        source: Box<dyn core::error::Error + Send + Sync>,
+        source: BoxError,
     },
     /// The endpoint answered, but not with success.
     #[error("{operation} answered {status}{}", match .detail { Some(d) => alloc::format!(": {d}"), None => String::new() })]
@@ -91,9 +94,13 @@ pub enum Error {
     /// The URL is not one we can dial.
     #[error("{0} is not a usable URL")]
     Url(String),
-    /// The certificate presented changed between two requests of one pairing attempt.
-    #[error("the server's certificate changed during the pairing attempt")]
-    IdentityChanged,
+    /// What was to be persisted could not be, so the server was not told that it was.
+    #[error("could not persist: {0}")]
+    Store(BoxError),
+    /// Roles and deployments make this node the communication server, and it is none:
+    /// see [`Pairing::with_communication_server`](super::Pairing::with_communication_server).
+    #[error("this node would have to be the communication server")]
+    NoCommunicationServer,
     /// The endpoint's version index offers no API version this crate speaks.
     #[error(
         "the endpoint offers API versions {offered:?}, none of which this crate speaks ({supported:?})"
@@ -115,266 +122,160 @@ pub enum Error {
 }
 
 impl Error {
-    /// Whether retrying after a back-off could plausibly work.
+    /// Whether trying again after a [back-off](super::Session::backoff) can work.
     ///
-    /// A `503` is the specification's own "try again soon"; a transport failure may be a
-    /// cable. Everything else is a decision, and repeating it will produce the same
-    /// decision.
+    /// `S2C §Session initiation` answers almost every failure with "Retry later". The
+    /// exceptions are a peer that no longer knows this node, for which see
+    /// [`is_unpaired`](Self::is_unpaired), and a pairing a person has to start again.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            // A cable, a DNS blip, a server still starting up.
-            Error::Transport { .. } | Error::Protocol(ConnectError::RateLimited) => true,
-            // `503` is the specification's own "try again soon"; every other code is a
-            // decision, and repeating the request reproduces the decision.
-            Error::Http { status, .. } => status.is_busy(),
+            Error::Transport { .. }
+            | Error::Store(_)
+            | Error::Protocol(ConnectError::RateLimited) => true,
+            Error::Protocol(ConnectError::SessionRefused(_)) => !self.is_unpaired(),
+            Error::Http {
+                operation, status, ..
+            } => {
+                status.is_busy()
+                    || status.0 >= 500
+                    // "The client can try again later": it has the older token still.
+                    || (status.is_unauthorized() && *operation == super::session::CONFIRM)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the peer says the nodes are not paired, so that only a new pairing helps.
+    #[must_use]
+    pub fn is_unpaired(&self) -> bool {
+        match self {
+            Error::Protocol(ConnectError::NotPaired) => true,
+            Error::Protocol(ConnectError::SessionRefused(refused)) => {
+                refused.error_message == SessionErrorMessage::NoLongerPaired
+            }
             _ => false,
         }
     }
 }
 
-/// The most of an endpoint's answer that will be read into memory.
-///
-/// The symmetric half of [`MAX_BODY_BYTES`](crate::connect::server::MAX_BODY_BYTES), and
-/// it matters for a reason that is easy to miss: during a LAN pairing the server is
-/// deliberately **not** authenticated — that is the whole meaning of
-/// [`TlsPolicy::LanPairingOnly`] — so the four pairing requests are answered by whatever
-/// is on the other end of the socket, which on a LAN is anything that got there first.
-/// Without a cap, a `reqwest` `text()` reads the lot.
-///
-/// Every S2 Connect body is a handful of identifiers, descriptions and Base64 challenges.
-/// `GET /v1/nodes` is the largest, and it is a list of node descriptions. A quarter of a
-/// mebibyte is four times what the server side accepts, so a long node list fits and a
-/// hostile endpoint still cannot make a constrained Resource Manager hold a gigabyte.
+/// The most of an endpoint's answer that is read. During a LAN pairing whoever answers is
+/// not authenticated yet, and the longest real answer is a list of node descriptions.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// The S2 Connect API versions this crate speaks, most preferred first.
 pub const API_VERSIONS: &[&str] = &["v1"];
 
 /// An HTTPS connection to one S2 Connect endpoint.
-#[derive(Debug, Clone)]
-pub(crate) struct Http {
+#[derive(Debug)]
+pub(super) struct Http {
     client: reqwest::Client,
-    /// The base URL as given: the endpoint's **unversioned** URL, whose index lists the
-    /// versions it serves.
+    /// The endpoint's **unversioned** URL, whose index lists the versions it serves.
     base: url::Url,
-    /// The versioned base every operation is joined onto, once the index has been read.
+    /// What every operation is joined onto, once the index has been read.
     versioned: tokio::sync::OnceCell<url::Url>,
     tls: TlsClient,
 }
 
 impl Http {
-    /// Open a connection to `base`: the endpoint's unversioned URL, as a DNS-SD
-    /// `pairingUrl` or an `initiateSessionUrl` carries it.
+    /// Connect to `base`: a DNS-SD `pairingUrl`, or an `initiateSessionUrl`.
     ///
     /// `S2C §Selecting the version`: "the client **must** always first determine which
-    /// version of the API it will use" — so the first request is `GET {base}`, which a
-    /// conforming server answers with its versions (`["v1"]`). A base that already ends
-    /// in a version segment (`…/v1/`) is used as given, without the probe, for peers that
-    /// hand out versioned URLs.
-    pub(crate) fn new(
+    /// version of the API it will use". A base that already ends in a version (`…/v1/`) is
+    /// used as it is, for peers that hand those out.
+    pub(super) fn new(
         base: &str,
-        policy: &TlsPolicy,
+        tls: TlsClient,
         timeout: core::time::Duration,
     ) -> Result<Self, Error> {
-        let tls = TlsClient::new(policy)?;
         let base = normalize(base)?;
         let client = reqwest::Client::builder()
             .use_preconfigured_tls(Arc::unwrap_or_clone(tls.config()))
             .timeout(timeout)
-            // S2 Connect is HTTPS only; a redirect to plain HTTP would silently drop the
-            // binding the whole protocol rests on.
+            // Shorter than servers keep an idle connection, so that none is reused as it closes.
+            .pool_idle_timeout(core::time::Duration::from_secs(5))
             .https_only(true)
+            // A redirect would leave the server the challenge response names.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("s2-kit/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|e| Error::Transport {
-                operation: "building the HTTPS client",
-                source: Box::new(e),
-            })?;
-        let versioned = tokio::sync::OnceCell::new();
-        if base
+            .map_err(transport("building the HTTPS client"))?;
+        let is_versioned = base
             .path_segments()
             .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
-            .is_some_and(is_version_segment)
-        {
-            let _ = versioned.set(base.clone());
-        }
+            .is_some_and(is_version_segment);
         Ok(Self {
             client,
+            versioned: tokio::sync::OnceCell::new_with(is_versioned.then(|| base.clone())),
             base,
-            versioned,
             tls,
         })
     }
 
-    /// The versioned base, reading the endpoint's version index the first time.
     async fn versioned(&self) -> Result<&url::Url, Error> {
         self.versioned
             .get_or_try_init(|| async {
                 const OPERATION: &str = "the API version index";
-                let response = self
-                    .client
-                    .get(self.base.clone())
-                    .send()
-                    .await
-                    .map_err(|e| Error::Transport {
-                        operation: OPERATION,
-                        source: Box::new(e),
-                    })?;
-                let text = self.read(OPERATION, response).await?;
+                let request = self.client.get(self.base.clone());
                 let offered: Vec<String> =
-                    serde_json::from_str(&text).map_err(|source| Error::Body {
-                        operation: OPERATION,
-                        source,
-                    })?;
-                let chosen = API_VERSIONS
+                    parse(OPERATION, &self.send(OPERATION, None, request).await?)?;
+                let Some(chosen) = API_VERSIONS
                     .iter()
                     .find(|ours| offered.iter().any(|theirs| theirs == *ours))
-                    .ok_or_else(|| Error::NoCommonApiVersion {
-                        offered: offered.clone(),
+                else {
+                    return Err(Error::NoCommonApiVersion {
+                        offered,
                         supported: API_VERSIONS,
-                    })?;
-                self.base
-                    .join(&alloc::format!("{chosen}/"))
-                    .map_err(|_| Error::Url(alloc::format!("{}{chosen}/", self.base)))
+                    });
+                };
+                join(&self.base, &alloc::format!("{chosen}/"))
             })
             .await
     }
 
-    pub(crate) fn tls(&self) -> &TlsClient {
+    pub(super) fn tls(&self) -> &TlsClient {
         &self.tls
     }
 
-    pub(crate) fn base(&self) -> &url::Url {
+    pub(super) fn base(&self) -> &url::Url {
         &self.base
     }
 
-    /// `POST {base}{path}`, with an optional bearer, expecting a body back.
-    pub(crate) async fn post<B: Serialize, R: DeserializeOwned>(
-        &self,
-        operation: &'static str,
-        path: &str,
-        bearer: Option<&str>,
-        body: &B,
-    ) -> Result<R, Error> {
-        let text = self.post_raw(operation, path, bearer, Some(body)).await?;
-        serde_json::from_str(&text).map_err(|source| Error::Body { operation, source })
-    }
-
-    /// `POST {base}{path}` with **no request body at all**, expecting one back.
+    /// `POST` an operation and return the body of its answer.
     ///
-    /// `confirmAccessToken` is the one operation `S2C-OAS session-init` defines with no
-    /// `requestBody`: the bearer *is* the message. Posting `null` with a JSON content type
-    /// — which is what serialising `()` produces — is a body the specification does not
-    /// define, and a peer entitled to validate against the OpenAPI is entitled to refuse
-    /// it.
-    pub(crate) async fn post_bodyless<R: DeserializeOwned>(
+    /// `None` sends no body at all, which is what `confirmAccessToken` defines.
+    pub(super) async fn post<B: Serialize>(
         &self,
         operation: &'static str,
-        path: &str,
-        bearer: Option<&str>,
-    ) -> Result<R, Error> {
-        let url = self.join(path).await?;
-        let mut request = self.client.post(url);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|e| Error::Transport {
-            operation,
-            source: Box::new(e),
-        })?;
-        let text = self.read(operation, response).await?;
-        serde_json::from_str(&text).map_err(|source| Error::Body { operation, source })
-    }
-
-    /// `POST {base}{path}` where `204 No Content` is a legitimate answer meaning "nothing".
-    ///
-    /// `waitForPairing`'s: `S2C-OAS` gives its `200` list `minItems: 1`, and a hold that
-    /// ran out is `204` — "No action for the client, try again."
-    pub(crate) async fn post_or_no_content<B: Serialize, R: DeserializeOwned>(
-        &self,
-        operation: &'static str,
-        path: &str,
-        bearer: Option<&str>,
-        body: &B,
-    ) -> Result<Option<R>, Error> {
-        let url = self.join(path).await?;
-        let mut request = self.client.post(url).json(body);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|e| Error::Transport {
-            operation,
-            source: Box::new(e),
-        })?;
-        if response.status() == reqwest::StatusCode::NO_CONTENT {
-            return Ok(None);
-        }
-        let text = self.read(operation, response).await?;
-        serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|source| Error::Body { operation, source })
-    }
-
-    /// `POST {base}{path}` where the answer has no body worth reading.
-    pub(crate) async fn post_empty<B: Serialize>(
-        &self,
-        operation: &'static str,
-        path: &str,
-        bearer: Option<&str>,
-        body: Option<&B>,
-    ) -> Result<(), Error> {
-        self.post_raw(operation, path, bearer, body).await.map(drop)
-    }
-
-    /// `GET {base}{path}`.
-    pub(crate) async fn get<R: DeserializeOwned>(
-        &self,
-        operation: &'static str,
-        path: &str,
-    ) -> Result<R, Error> {
-        let url = self.join(path).await?;
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| Error::Transport {
-                operation,
-                source: Box::new(e),
-            })?;
-        let text = self.read(operation, response).await?;
-        serde_json::from_str(&text).map_err(|source| Error::Body { operation, source })
-    }
-
-    async fn post_raw<B: Serialize>(
-        &self,
-        operation: &'static str,
-        path: &str,
         bearer: Option<&str>,
         body: Option<&B>,
     ) -> Result<String, Error> {
-        let url = self.join(path).await?;
-        let mut request = self.client.post(url);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
+        let mut request = self.client.post(join(self.versioned().await?, operation)?);
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.map_err(|e| Error::Transport {
-            operation,
-            source: Box::new(e),
-        })?;
-        self.read(operation, response).await
+        self.send(operation, bearer, request).await
     }
 
-    async fn read(
+    /// `GET` an operation.
+    pub(super) async fn get<R: DeserializeOwned>(
         &self,
         operation: &'static str,
-        response: reqwest::Response,
+    ) -> Result<R, Error> {
+        let request = self.client.get(join(self.versioned().await?, operation)?);
+        parse(operation, &self.send(operation, None, request).await?)
+    }
+
+    async fn send(
+        &self,
+        operation: &'static str,
+        bearer: Option<&str>,
+        mut request: reqwest::RequestBuilder,
     ) -> Result<String, Error> {
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        let response = request.send().await.map_err(transport(operation))?;
         let status = Status(response.status().as_u16());
         let text = read_bounded(operation, response).await?;
         if status.is_success() {
@@ -386,12 +287,33 @@ impl Http {
             detail: (!text.is_empty()).then_some(text),
         })
     }
+}
 
-    async fn join(&self, path: &str) -> Result<url::Url, Error> {
-        let base = self.versioned().await?;
-        base.join(path.trim_start_matches('/'))
-            .map_err(|_| Error::Url(alloc::format!("{base}{path}")))
+/// Read a body the schema defines.
+pub(super) fn parse<R: DeserializeOwned>(operation: &'static str, text: &str) -> Result<R, Error> {
+    serde_json::from_str(text).map_err(|source| Error::Body { operation, source })
+}
+
+fn transport<E: Into<BoxError>>(operation: &'static str) -> impl Fn(E) -> Error {
+    move |source| Error::Transport {
+        operation,
+        source: source.into(),
     }
+}
+
+/// Bytes from the operating system's generator.
+pub(super) fn random<const N: usize>() -> Result<[u8; N], Error> {
+    use rand::TryRng as _;
+    let mut bytes = [0; N];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(transport("drawing randomness"))?;
+    Ok(bytes)
+}
+
+fn join(base: &url::Url, path: &str) -> Result<url::Url, Error> {
+    base.join(path)
+        .map_err(|_| Error::Url(alloc::format!("{base}{path}")))
 }
 
 /// `v` followed by digits: a path segment that names an API version.
@@ -401,12 +323,7 @@ fn is_version_segment(segment: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Read a response body, refusing anything past [`MAX_RESPONSE_BYTES`].
-///
-/// Chunk by chunk rather than `Response::text()`, because `text()` has already allocated
-/// the whole body by the time it returns a value anyone could measure. `Content-Length` is
-/// checked first where the server sent one — it is a hint and not a promise, so the
-/// running total is what actually enforces the cap.
+/// Read a response body chunk by chunk, so that an endless one is refused in time.
 async fn read_bounded(
     operation: &'static str,
     mut response: reqwest::Response,
@@ -424,22 +341,14 @@ async fn read_bounded(
 
     let mut body: Vec<u8> = Vec::new();
     loop {
-        let chunk = response.chunk().await.map_err(|e| Error::Transport {
-            operation,
-            source: Box::new(e),
-        })?;
+        let chunk = response.chunk().await.map_err(transport(operation))?;
         let Some(chunk) = chunk else { break };
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
-    // Not `from_utf8_lossy`: a body that is not UTF-8 is not an S2 Connect body, and
-    // replacing the bad bytes would hand the JSON parser a plausible-looking lie.
-    String::from_utf8(body).map_err(|e| Error::Transport {
-        operation,
-        source: Box::new(e),
-    })
+    String::from_utf8(body).map_err(transport(operation))
 }
 
 /// Make a base URL joinable: HTTPS, and ending in a slash.
@@ -503,36 +412,43 @@ mod tests {
     }
 
     #[test]
-    fn the_statuses_the_specification_distinguishes_are_distinguished() {
-        assert!(Status(200).is_success());
-        assert!(Status(204).is_success());
-        assert!(!Status(400).is_success());
-        // "Provided pairingAttemptId not accepted. The client may restart the pairing
-        // process" — recoverable.
-        assert!(Status(401).is_unauthorized());
-        // "The PairingAttempt has failed and cannot proceed" — not.
-        assert!(Status(403).is_forbidden());
-        // "The server is temporarily not able to process the pairing request, try again
-        // soon."
-        assert!(Status(503).is_busy());
-    }
-
-    #[test]
-    fn only_the_errors_worth_retrying_say_they_are() {
-        let busy = Error::Http {
-            operation: "requestPairing",
-            status: Status(503),
+    fn what_is_worth_retrying_says_so() {
+        let http = |operation, status| Error::Http {
+            operation,
+            status: Status(status),
             detail: None,
         };
-        assert!(busy.is_transient());
-        let refused = Error::Http {
-            operation: "requestPairing",
-            status: Status(400),
-            detail: None,
+        let refused = |error_message| {
+            Error::Protocol(ConnectError::SessionRefused(
+                crate::connect::proto::SessionRefused {
+                    error_message,
+                    additional_info: None,
+                },
+            ))
         };
-        assert!(!refused.is_transient());
-        assert!(!Error::IdentityChanged.is_transient());
-        assert!(Error::Protocol(ConnectError::RateLimited).is_transient());
-        assert!(!Error::Protocol(ConnectError::ChallengeFailed).is_transient());
+        for error in [
+            http("requestPairing", 429),
+            http("requestPairing", 503),
+            http("initiateSession", 500),
+            http("initiateSession", 502),
+            http("confirmAccessToken", 401),
+            refused(SessionErrorMessage::Other),
+            refused(SessionErrorMessage::IncompatibleS2MessageVersions),
+            Error::Protocol(ConnectError::RateLimited),
+            Error::Store("disk full".into()),
+        ] {
+            assert!(error.is_transient() && !error.is_unpaired(), "{error}");
+        }
+        for (error, unpaired) in [
+            (http("requestPairing", 400), false),
+            (http("requestConnectionDetails", 401), false),
+            (http("requestConnectionDetails", 403), false),
+            (Error::Protocol(ConnectError::ChallengeFailed), false),
+            (Error::Protocol(ConnectError::NotPaired), true),
+            (refused(SessionErrorMessage::NoLongerPaired), true),
+        ] {
+            assert!(!error.is_transient(), "{error}");
+            assert_eq!(error.is_unpaired(), unpaired, "{error}");
+        }
     }
 }

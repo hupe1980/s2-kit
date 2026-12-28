@@ -1,7 +1,8 @@
 +++
 title = "HandshakeResponse"
-description = "Establishes the S2 protocol version to use during this S2 session."
+description = "Establishes the S2 protocol version to use during this S2 session. HandshakeResponse in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "HandshakeResponse — S2 data model"
 generated = true
 +++
 

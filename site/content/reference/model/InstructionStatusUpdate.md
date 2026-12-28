@@ -1,7 +1,8 @@
 +++
 title = "InstructionStatusUpdate"
-description = "Message sent to indicate the status of an instruction."
+description = "Message sent to indicate the status of an instruction. InstructionStatusUpdate in the S2 energy flexibility standard: fields, types and which are required."
 [extra]
+seo_title = "InstructionStatusUpdate — S2 data model"
 generated = true
 +++
 

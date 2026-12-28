@@ -79,25 +79,20 @@ rules![
         "Implied rather than stated: nothing in S2 JSON requires uniqueness, but a repeated id makes reception statuses ambiguous. A warning for that reason.";
     TIMESTAMP_SKEW = "S2-MSG-003", Warning, true,
         "A timestamp is further from the local clock than its meaning allows",
-        "No rule in the standard; a peer whose clock is wrong by hours will plan against the wrong quarter hour. Two thresholds, because S2 timestamps mean two things: one that says when something *happened* (`measurement_timestamp`, `transition_timestamp`, `InstructionStatusUpdate.timestamp`) must not be in the future by more than the configured skew tolerance, while one that says when something *will* happen (`valid_from`, `start_time`, `execution_time`) is expected to be in the future and is only remarked on beyond a year. Never an error: two conforming implementations with different clocks must still be able to talk, and nothing is ever reported for a timestamp in the past, which the standard says means \"already\".";
+        "Not in the standard. A timestamp of something that *happened* (`measurement_timestamp`, `transition_timestamp`, `InstructionStatusUpdate.timestamp`) may be in the future by the configured skew tolerance; one of something that *will* happen (`valid_from`, `start_time`, `execution_time`) by a year. A timestamp in the past is never reported.";
 
 
     // The three below are raised by the session engines rather than by `Validate`: they
-    // describe how a message *arrived*, which no amount of looking at a decoded message
-    // can tell you. They are rules all the same, because the point of a rule identifier
-    // is that a `diagnostic_label` is greppable across a fleet — and "the frame did not
-    // decode", "the frame carried a property the schema does not define" and "this
-    // device cannot act on it right now" are three different things an operator needs to
-    // be able to count separately.
+    // describe how a message *arrived*.
     DECODE_FAILED = "S2-MSG-004", Error, false,
         "The frame could not be decoded into an S2 message",
-        "`S2J schemas/ReceptionStatusValues`: INVALID_DATA is \"Message not understood (e.g. not valid JSON, no message_id found)\" and INVALID_MESSAGE is \"Message was not according to schema\". Which of the two is chosen is `DecodeError::status_value`; this identifier is what carries it into the diagnostic label.";
+        "`S2J schemas/ReceptionStatusValues`: INVALID_DATA is \"Message not understood (e.g. not valid JSON, no message_id found)\" and INVALID_MESSAGE is \"Message was not according to schema\".";
     UNKNOWN_PROPERTY = "S2-MSG-005", Warning, false,
         "A property the schema does not define was removed before decoding",
         "`S2J` sets `additionalProperties: false` on every object, so a strict endpoint refuses such a message outright. A proxy reading in `Strictness::Lenient` forwards it instead and says what it dropped — a warning, because the proxy is not the party entitled to refuse.";
     APPLICATION_REFUSED = "S2-MSG-006", Error, false,
         "The receiving application refused the message through its inbound policy",
-        "`S2J schemas/ReceptionStatusValues`: TEMPORARY_ERROR is \"Receiver encountered an error ... try to send the message again\" and PERMANENT_ERROR \"an error which it cannot recover from\". Neither is a judgement about the message, so no other rule can express it; it is the one status a `Validate` implementation could never choose.";
+        "`S2J schemas/ReceptionStatusValues`: TEMPORARY_ERROR is \"Receiver encountered an error ... try to send the message again\" and PERMANENT_ERROR \"an error which it cannot recover from\". Neither is a judgement about the message.";
 
     ROLE_REQUIRED_FIELD = "S2-MSG-007", Error, false,
         "A field that is optional in general is mandatory for this sender's role",
@@ -105,7 +100,11 @@ rules![
 
     PROFILE_FIELD = "S2-MSG-008", Error, true,
         "A field must be present exactly when the negotiated wire profile defines it",
-        "`S2C §Versioning of JSON Schema files`: the negotiated version selects which schema the messages are read against, and the two tagged versions of S2 JSON differ in one field — `DDBC.SystemDescription.present_demand_rate` is required in `v0.0.2-beta` and was removed in `v1.0.0`, where `DDBC.PresentDemandStatus` carries it instead (erratum E13). The decoder already refuses the wrong shape on the way in; this is the same rule applied on the way *out*, so an endpoint learns at the call site rather than from the peer's `INVALID_MESSAGE`.";
+        "`S2C §Versioning of JSON Schema files`: the negotiated version selects which schema the messages are read against, and the two tagged versions of S2 JSON differ in one field — `DDBC.SystemDescription.present_demand_rate` is required in `v0.0.2-beta` and was removed in `v1.0.0`, where `DDBC.PresentDemandStatus` carries it instead (erratum E13). The decoder refuses the wrong shape on the way in; this rule checks it on the way *out*.";
+
+    EXPLICIT_NULL = "S2-MSG-009", Warning, false,
+        "An optional property is null instead of absent",
+        "`S2J` gives every property one type and none of them is `null`, so a validating peer refuses such a message. Accepted here, because many JSON writers spell an absent value this way and it cannot mean anything else.";
 
     // --- measurements and forecasts --------------------------------------
     ONE_VALUE_PER_QUANTITY = "S2-PM-001", Error, false,
@@ -130,10 +129,10 @@ rules![
         "`S2J messages/SelectControlType.control_type`: \"Must be one of the available ControlTypes as defined in the ResourceManagerDetails.\"";
     CURRENCY_REQUIRED = "S2-RMD-002", Warning, true,
         "A resource that publishes costs should declare a currency",
-        "`S2J messages/ResourceManagerDetails.currency`: \"Mandatory if cost information is published.\" Not stated is what counts as publishing it: the standard\'s own heat-pump walkthrough sends running_costs and transition_costs of zero while saying \"This heat pump does not define any costs related parameters, so no currency needs to be provided\" (erratum E17). Refusing that example would make this crate stricter than the documentation it implements, so it is a warning.";
+        "`S2J messages/ResourceManagerDetails.currency`: \"Mandatory if cost information is published.\" A warning, because the standard\'s own heat-pump walkthrough sends costs of zero without one (erratum E17).";
     DUPLICATE_ROLE = "S2-RMD-003", Warning, false,
         "A resource should declare each role once per commodity",
-        "`S2J messages/ResourceManagerDetails.roles` is \"one or more energy Roles\" bounded at `maxItems: 3` \u{2014} exactly the number of `RoleType` values, while `Commodity` has four. A cap of three cannot be counting commodities, so it is counting role types, and a battery that is storage, load *and* generator for electricity is saying so in the only way the schema allows (erratum E30). What this rule reports is therefore the narrow case the schema still cannot express: the same `(role, commodity)` pair twice, which carries no information either way. A warning rather than an error, for the same reason as `S2-ACT-002` \u{2014} the schema does not say the items are distinct.";
+        "Not stated. `S2J messages/ResourceManagerDetails.roles` allows several roles for one commodity, such as a battery that is storage, load *and* generator (erratum E30); the same `(role, commodity)` pair twice carries no information.";
     NO_SELECTION_OFFERED = "S2-RMD-004", Warning, false,
         "NO_SELECTION is not something a resource can offer",
         "`S2J schemas/ControlType`: NO_SELECTION is \"to be used if no control type is or has been selected\" — a state, not a capability.";
@@ -154,10 +153,10 @@ rules![
     // these are one pair of rules rather than two.
     COMMODITY_WITHOUT_POWER_RANGE = "S2-ACT-001", Warning, false,
         "Every operation mode should publish a power range for each commodity the actuator supports",
-        "The schema does not require it, but `s2-python` — the reference implementation — refuses an FRBC.ActuatorDescription whose operation mode elements do not cover every entry of `supported_commodities`, so a message without them will not reach a peer built on it. A warning rather than an error because this crate refuses only what the standard refuses; the point of the rule is that the gap is worth seeing before a field trial finds it.";
+        "Not required by the schema, so a warning. `s2-python` refuses an FRBC.ActuatorDescription without them.";
     DUPLICATE_SUPPORTED_COMMODITY = "S2-ACT-002", Warning, false,
         "An actuator should list each supported commodity once",
-        "The schema bounds the array at four but does not say the items are distinct. `s2-python` rejects a repeat; a duplicate carries no information either way, so this crate reports rather than refuses.";
+        "Not stated by the schema, so a warning. `s2-python` refuses a repeat.";
 
     // --- operation mode statuses ------------------------------------------
     PREVIOUS_MODE_MISSING = "S2-STATUS-001", Warning, true,
@@ -165,7 +164,10 @@ rules![
         "`S2J messages/FRBC.ActuatorStatus.previous_operation_mode_id`: \"This value shall always be provided, unless the active FRBC.OperationMode is the first FRBC.OperationMode the Resource Manager is aware of.\" OMBC.Status and DDBC.ActuatorStatus carry the same field with the same sentence, so this is one rule rather than three — and \"the first the Resource Manager is aware of\" is per actuator, not per session.";
     UNKNOWN_TIMER = "S2-STATUS-002", Error, true,
         "A timer status must name a timer the description declares",
-        "`S2J schemas/Timer.id`: an identifier is \"unique in the scope of the OMBC.SystemDescription, FRBC.ActuatorDescription or DDBC.ActuatorDescription in which it is used\", so a `*.TimerStatus` naming a timer no description declares refers to nothing. Its own identifier rather than the transition rule's, because a `diagnostic_label` is worth having only if one identifier means one condition (D28) — and \"this transition points at a timer that does not exist\" and \"you are reporting on a timer that does not exist\" are two conditions an operator counts separately.";
+        "`S2J schemas/Timer.id`: an identifier is \"unique in the scope of the OMBC.SystemDescription, FRBC.ActuatorDescription or DDBC.ActuatorDescription in which it is used\", so a `*.TimerStatus` naming a timer no description declares refers to nothing.";
+    TRANSITION_TIME_MISSING = "S2-STATUS-003", Warning, true,
+        "A status after the first for the same actuator should say when the transition began",
+        "`S2J messages/FRBC.ActuatorStatus.transition_timestamp`: \"This value shall always be provided, unless the active FRBC.OperationMode is the first FRBC.OperationMode the Resource Manager is aware of.\" OMBC.Status and DDBC.ActuatorStatus say the same. A warning like `S2-STATUS-001`, because a receiver cannot tell which mode was the first the sender was aware of.";
 
     // --- instructions -----------------------------------------------------
     DUPLICATE_INSTRUCTION_ID = "S2-INST-001", Error, true,
@@ -188,9 +190,9 @@ rules![
         "the S2 documentation, *Operation modes*: \"a RM can activate another Operation Mode without the CEM requesting it, and it is even allowed to activate an Operation Mode even if there is no transition\" — so this is advice, not a refusal.";
 
     // --- revocation -------------------------------------------------------
-    REVOKE_ROLE_MISMATCH = "S2-REV-001", Warning, true,
+    REVOKE_ROLE_MISMATCH = "S2-REV-001", Error, true,
         "The revoked object type is not one this sender owns",
-        "`S2C §State of communication` lists RevokeObject only for the RM, while `S2J schemas/RevokableObjects` contains every instruction type, which only a CEM sends (erratum E6).";
+        "`S2C §State of communication` lists RevokeObject among the messages the RM may send and not among the CEM's. `S2J schemas/RevokableObjects` contains the instruction types, which only a CEM sends, so a CEM revoking its own instruction is the one exception (erratum E6); neither text lets either side revoke what the other published.";
     REVOKE_UNKNOWN = "S2-REV-002", Warning, true,
         "The revoked object was never published on this session",
         "Not stated. Revoking something the peer never saw is harmless but almost always a bug.";
@@ -232,7 +234,7 @@ rules![
         "At most one envelope per CommodityQuantity",
         "`S2J messages/PEBC.Instruction.power_envelopes`: \"at most one PEBC.PowerEnvelope for each CommodityQuantity.\"";
     PEBC_UNKNOWN_CONSTRAINTS = "S2-PEBC-005", Error, true,
-        "An instruction must reference power constraints that are published and in force",
+        "An instruction must reference power constraints that are published",
         "`S2J messages/PEBC.Instruction.power_constraints_id`: \"Identifier of the PEBC.PowerConstraints this PEBC.Instruction was based on.\"";
     PEBC_OUTSIDE_ALLOWED = "S2-PEBC-006", Error, true,
         "An envelope limit must lie within an allowed range for its quantity",
@@ -240,6 +242,9 @@ rules![
     PEBC_ENERGY_ORDER = "S2-PEBC-007", Error, false,
         "The lower average power must not exceed the upper",
         "`S2J messages/PEBC.EnergyConstraint`: the description of `lower_average_power` repeats the line above it by mistake and says \"greater than or equal to lower_average_power\"; it means at most `upper_average_power` (erratum E3).";
+    PEBC_NOT_IN_FORCE = "S2-PEBC-008", Warning, true,
+        "The constraints an instruction is based on should be in force when it executes",
+        "`S2J messages/PEBC.PowerConstraints.valid_from`: \"Moment this PEBC.PowerConstraints start to be valid\", and `valid_until`: \"Moment until this PEBC.PowerConstraints is valid.\" Not stated is that an instruction must fall inside that window, so a warning. Judged at `execution_time`, or now when that has passed: \"When the specified execution time is in the past, execution must start as soon as possible.\"";
 
     // --- PPBC -------------------------------------------------------------
     PPBC_WINDOW = "S2-PPBC-001", Error, false,
@@ -256,16 +261,22 @@ rules![
         "`S2J messages/PPBC.PowerProfileStatus.sequence_container_status`: \"Array with status information for all PPBC.PowerSequenceContainers in the PPBC.PowerProfileDefinition.\"";
     PPBC_PROGRESS = "S2-PPBC-005", Error, false,
         "A status for a sequence that has started must report its progress",
-        "`S2J schemas/PPBC.PowerSequenceContainerStatus.progress`: \"A value must be provided, unless no sequence has been selected or the selected sequence hasn't started yet.\" This is the half the sentence states plainly: once the selected sequence is running, the CEM is told how far in it is.";
+        "`S2J schemas/PPBC.PowerSequenceContainerStatus.progress`: \"A value must be provided, unless no sequence has been selected or the selected sequence hasn't started yet.\"";
     PPBC_WINDOW_TOO_SHORT = "S2-PPBC-006", Warning, false,
         "The window is shorter than the shortest sequence offered",
         "Implied by the two together: a task that cannot finish inside its own window is one no CEM can schedule.";
     PPBC_PROGRESS_UNEXPECTED = "S2-PPBC-007", Warning, false,
         "Progress was reported for a sequence that has not started",
-        "The converse of `S2-PPBC-005`, and it is **not stated**. `S2J schemas/PPBC.PowerSequenceContainerStatus.progress` says a value \"must be provided, unless no sequence has been selected or the selected sequence hasn\u{2019}t started yet\" — which grants permission to omit it, and does not forbid sending it. A `progress` of zero beside a `SCHEDULED` status is redundant rather than wrong, and refusing it would make this crate stricter than the standard (D4). A warning, so a peer that means something by it is still heard.";
+        "The converse of `S2-PPBC-005`. The standard allows leaving `progress` out before the sequence starts and does not forbid sending it, so a warning.";
     PPBC_SEQUENCE_NOT_NAMED = "S2-PPBC-008", Error, false,
         "A status that says a sequence was selected must name which one",
-        "`S2J schemas/PPBC.PowerSequenceContainerStatus.selected_sequence_id`: \"When no ID is given, no sequence was selected yet.\" Read the other way round, which is the way a receiver reads it: a status whose `status` is anything but NOT_SCHEDULED asserts that a sequence *was* selected, and a CEM that is not told which one cannot match the progress to a duration.";
+        "`S2J schemas/PPBC.PowerSequenceContainerStatus.selected_sequence_id`: \"When no ID is given, no sequence was selected yet.\" So any status but NOT_SCHEDULED needs one.";
+    PPBC_STATUS_UNKNOWN_OBJECT = "S2-PPBC-009", Error, true,
+        "A profile status must name a container and a sequence the profile has",
+        "`S2J schemas/PPBC.PowerSequenceContainerStatus.sequence_container_id`: \"ID of the PPBC.PowerSequenceContainer this PPBC.PowerSequenceContainerStatus provides information about.\", and `selected_sequence_id`: \"ID of selected PPBC.PowerSequence.\"";
+    PPBC_STATUS_UNKNOWN_PROFILE = "S2-PPBC-010", Warning, true,
+        "A profile status names a profile that is not published",
+        "`S2J schemas/PPBC.PowerSequenceContainerStatus.power_profile_id`: \"ID of the PPBC.PowerProfileDefinition of which the data element 'sequence_container_id' refers to.\" Not stated is what a status about a revoked or finished profile means, and one may still be on its way, so a warning.";
 
     // --- OMBC -------------------------------------------------------------
     OMBC_UNKNOWN_MODE = "S2-OMBC-001", Error, true,

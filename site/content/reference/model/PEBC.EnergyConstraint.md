@@ -2,6 +2,7 @@
 title = "PEBC.EnergyConstraint"
 description = "The PEBC.EnergyConstraint type of the S2 energy flexibility standard: its fields, their types, and which are required."
 [extra]
+seo_title = "PEBC.EnergyConstraint — S2 data model"
 generated = true
 +++
 

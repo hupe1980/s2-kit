@@ -1,10 +1,10 @@
 //! S2 Connect as pure state machines: no sockets, no clock, no hidden randomness.
 //!
-//! Everything a driver could forget lives here instead — the HMAC binding that defeats a
-//! man in the middle, the fifteen-second pairing budget, the one-attempt-per-node-per-
-//! second rate limit, the pending-token exchange that must not strand a pairing if the
-//! network drops between two requests.
+//! The rules a request handler could forget live here: the HMAC binding, the
+//! fifteen-second pairing budget, the per-node rate limit, and the two-phase token
+//! rotation.
 
+mod fingerprint;
 pub mod lan;
 pub mod pairing;
 pub mod session_init;
@@ -18,19 +18,21 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::types::Duration;
 
+pub use fingerprint::Fingerprint;
 pub use lan::{
-    CancelPreparePairing, LONG_POLL_HOLD, LONG_POLL_TIMEOUT, NodeListing, PreparePairing,
-    PrepareRefused, WaitAction, WaitErrorMessage, WaitForPairing, WaitInstruction,
+    CancelPreparePairing, LONG_POLL_HOLD, LONG_POLL_TIMEOUT, PreparePairing, WaitAction,
+    WaitErrorMessage, WaitForPairing, WaitInstruction,
 };
 pub use pairing::{
-    ConnectionDetails, ConnectionDetailsPost, ConnectionDetailsRequest, FinalizePairing,
-    MINIMUM_SERVER_DELAY, NextStep, PAIRING_BUDGET, Pairing, PairingAccepted, PairingAttemptId,
-    PairingClient, PairingErrorMessage, PairingRefused, PairingRequest, PairingServer, PairingStep,
+    CommunicationServer, ConnectionDetails, ConnectionDetailsPost, ConnectionDetailsRequest,
+    FinalizePairing, MINIMUM_SERVER_DELAY, NextStep, PAIRING_BUDGET, Pairing, PairingAccepted,
+    PairingAttemptId, PairingClient, PairingEntropy, PairingErrorMessage, PairingRefused,
+    PairingRequest, PairingServer, PairingStep,
 };
 pub use session_init::{
-    COMMUNICATION_TOKEN_LIFETIME, CommunicationDetails, SessionCredentials, SessionErrorMessage,
-    SessionGrant, SessionInitClient, SessionInitServer, SessionRefused, SessionRequest, TokenStore,
-    UnpairRequest,
+    COMMUNICATION_TOKEN_LIFETIME, ClientTokens, CommunicationDetails, PENDING_TOKEN_LIFETIME, Peer,
+    ServerTokens, SessionCredentials, SessionErrorMessage, SessionGrant, SessionInitClient,
+    SessionInitServer, SessionRefused, SessionRequest, UnpairRequest,
 };
 
 /// Which side of an S2 conversation a node hosts.
@@ -242,21 +244,13 @@ impl core::fmt::Debug for PairingToken {
 
 /// Whether a pairing token expires.
 ///
-/// # A four-character token is weaker than it looks
+/// # Use more than four characters
 ///
-/// The specification's stated mitigation for brute force is the server's one-second delay
-/// and its per-node serialisation ([`pairing::MINIMUM_SERVER_DELAY`]), and this crate
-/// implements both. They bound *online* guessing.
-///
-/// They do not bound offline guessing, because `requestPairing` answers with
-/// `R_c = HMAC(C_c, T ‖ F)` for a challenge the caller chose, and `F` — the server's
-/// leaf-certificate fingerprint — is public. One reachable request is therefore enough to
-/// recover the token at leisure: a [`Dynamic`](Self::Dynamic) token's four alphanumeric
-/// characters are 14.7 million candidates, which is seconds of GPU time, and its five
-/// minutes of validity do not help against an attacker who already has the answer.
-///
-/// So: prefer longer tokens than the minimum, and treat the minimum as what it is — a
-/// floor the specification permits, recorded as erratum E18.
+/// The server's delay ([`pairing::MINIMUM_SERVER_DELAY`]) and its one attempt at a time
+/// bound *online* guessing only. `requestPairing` answers with `R_c = HMAC(C_c, T ‖ F)` for
+/// a challenge the caller chose, and `F` is public, so one request allows an offline attack.
+/// The four characters the specification allows a [`Dynamic`](Self::Dynamic) token are 14.7
+/// million candidates: seconds of GPU time (erratum E18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     /// Generated on demand and expiring; five minutes is recommended. At least
@@ -330,43 +324,25 @@ pub struct AccessToken(String);
 pub struct CommunicationToken(String);
 
 macro_rules! opaque_token {
-    ($ty:ident, $name:literal, $lifetime:expr) => {
+    ($ty:ident, $name:literal) => {
         impl $ty {
-            /// The fewest bytes of entropy the specification requires.
-            pub const MIN_BYTES: usize = 32;
-
             /// Wrap a token received from a peer.
             #[must_use]
             pub fn new(value: impl Into<String>) -> Self {
                 Self(value.into())
             }
 
-            /// Generate one from 32 bytes of cryptographically secure randomness.
-            ///
-            /// The bytes are a parameter rather than drawn here, so the protocol layer
-            /// stays pure and a test can pin them.
-            pub fn from_entropy(bytes: &[u8]) -> Result<Self, ConnectError> {
-                if bytes.len() < Self::MIN_BYTES {
-                    return Err(ConnectError::WeakSecret {
-                        got: bytes.len(),
-                        need: Self::MIN_BYTES,
-                    });
-                }
-                Ok(Self(
-                    base64::engine::general_purpose::STANDARD.encode(bytes),
-                ))
+            /// Generate one from 32 bytes of cryptographically secure randomness, the fewest
+            /// `S2C` allows. The bytes are a parameter, so this layer stays pure.
+            #[must_use]
+            pub fn from_entropy(bytes: &[u8; 32]) -> Self {
+                Self(base64_encode(bytes))
             }
 
             /// The Base64 form, which is what travels.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
-            }
-
-            /// How long the specification says it stays usable.
-            #[must_use]
-            pub const fn lifetime() -> Duration {
-                $lifetime
             }
 
             /// Whether another token is this one, compared in constant time.
@@ -378,14 +354,11 @@ macro_rules! opaque_token {
             /// Whether a token as it arrived on the wire is this one, compared in
             /// constant time.
             ///
-            /// A short-circuiting `==` on a bearer token leaks its prefix to anyone who
-            /// can time the answer, which is why these types have no `PartialEq` at all:
-            /// there is no way to compare them carelessly.
+            /// These types have no `PartialEq`, because `==` would leak a prefix through
+            /// timing.
             #[must_use]
             pub fn verify_str(&self, presented: &str) -> bool {
                 use subtle::ConstantTimeEq as _;
-                // Length is not a secret — the encoding fixes it — so an early return on
-                // a mismatch reveals nothing a listener could not already count.
                 self.0.len() == presented.len()
                     && bool::from(self.0.as_bytes().ct_eq(presented.as_bytes()))
             }
@@ -399,13 +372,8 @@ macro_rules! opaque_token {
     };
 }
 
-// 5 years and 30 seconds, as `s2-connect-common.yml` gives them.
-opaque_token!(AccessToken, "AccessToken", Duration::from_secs(157_680_000));
-opaque_token!(
-    CommunicationToken,
-    "CommunicationToken",
-    Duration::from_secs(30)
-);
+opaque_token!(AccessToken, "AccessToken");
+opaque_token!(CommunicationToken, "CommunicationToken");
 
 /// Information about a node, as `s2-connect-common.yml` defines it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +423,9 @@ pub enum ConnectError {
     /// A node identifier is not a legal identifier.
     #[error("the node identifier is malformed")]
     MalformedNodeId,
+    /// A certificate fingerprint is not 32 bytes of hexadecimal.
+    #[error("not a SHA-256 certificate fingerprint")]
+    MalformedFingerprint,
     /// A challenge or token carries less entropy than the specification requires.
     #[error("a secret of {got} bytes is weaker than the {need} the specification requires")]
     WeakSecret {
@@ -496,6 +467,12 @@ pub enum ConnectError {
     /// The peer offered no version, protocol or algorithm in common.
     #[error("no common {0}")]
     NoOverlap(&'static str),
+    /// The `pairingAttemptId` names no attempt, or one whose fifteen seconds are over.
+    #[error("the pairing attempt is unknown or has expired")]
+    UnknownAttempt,
+    /// This side failed: its store, or its random number generator. The peer hears `500`.
+    #[error("this side could not read or store the pairing")]
+    Internal,
     /// No pairing exists for this pair of node identifiers, or the token is wrong.
     #[error("not paired")]
     NotPaired,
@@ -517,57 +494,46 @@ pub enum ConnectError {
 /// `D` is the domain name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HmacBinding {
-    /// A LAN server: the fingerprint of its leaf certificate, already hex-decoded.
-    ///
-    /// "SHA256 certificate fingerprints are encoded into a hexadecimal string, and must
-    /// be decoded as hexadecimal string before it can be used as input (note that
-    /// fingerprint strings usually contain colons to separate bytes)."
-    LeafFingerprint(Vec<u8>),
+    /// A LAN server: the fingerprint of its **leaf** certificate.
+    LeafFingerprint(Fingerprint),
     /// A WAN server: its domain name, "including subdomains, without protocol or trailing
     /// slashes".
     DomainName(String),
 }
 
 impl HmacBinding {
-    /// A binding from a fingerprint written as hexadecimal, with or without colons.
-    pub fn from_hex_fingerprint(hex: &str) -> Result<Self, ConnectError> {
-        let digits: Vec<u8> = hex.bytes().filter(|b| *b != b':' && *b != b' ').collect();
-        if !digits.len().is_multiple_of(2) || digits.is_empty() {
-            return Err(ConnectError::WeakSecret {
-                got: digits.len() / 2,
-                need: 32,
-            });
-        }
-        let mut bytes = Vec::with_capacity(digits.len() / 2);
-        for pair in digits.chunks(2) {
-            let hi = hex_value(*pair.first().unwrap_or(&0))?;
-            let lo = hex_value(*pair.get(1).unwrap_or(&0))?;
-            bytes.push(hi << 4 | lo);
-        }
-        if bytes.len() < 32 {
-            return Err(ConnectError::WeakSecret {
-                got: bytes.len(),
-                need: 32,
-            });
-        }
-        Ok(Self::LeafFingerprint(bytes))
-    }
-
     fn as_bytes(&self) -> &[u8] {
         match self {
-            HmacBinding::LeafFingerprint(bytes) => bytes,
+            HmacBinding::LeafFingerprint(fingerprint) => fingerprint.as_bytes(),
             HmacBinding::DomainName(name) => name.as_bytes(),
         }
     }
 }
 
-fn hex_value(b: u8) -> Result<u8, ConnectError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(ConnectError::MalformedPairingCode),
+/// Read a list of enum values, leaving out the ones this version does not know.
+///
+/// `S2C §Versioning of OpenAPI files`: "adding items to certain lists of enums (e.g. the
+/// list of supported hash functions) is considered backwards compatible".
+pub(crate) fn known_values<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value<T> {
+        Known(T),
+        // A `String`, so that a list of something else entirely is still an error.
+        Unknown(#[allow(dead_code)] String),
     }
+    let values = Vec::<Value<T>>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .filter_map(|value| match value {
+            Value::Known(value) => Some(value),
+            Value::Unknown(_) => None,
+        })
+        .collect())
 }
 
 /// How S2 messages travel once a session is initiated.
@@ -594,10 +560,16 @@ pub enum HmacHashingAlgorithm {
 ///
 /// The challenge is a nonce of at least 32 random bytes; the answer is
 /// `HMAC(key = challenge, message = token ‖ binding)`. Both sides compute it, and the one
-/// that issued the challenge compares — in constant time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// that issued the challenge compares, in constant time.
+#[derive(Clone)]
 pub struct ChallengeResponse {
     bytes: [u8; 32],
+}
+
+impl core::fmt::Debug for ChallengeResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ChallengeResponse(<redacted>)")
+    }
 }
 
 impl ChallengeResponse {
@@ -691,7 +663,7 @@ pub type Backoff = crate::session::Backoff;
 
 /// The DNS-SD service S2 Connect uses.
 pub mod dnssd {
-    use super::{Deployment, Role};
+    use super::Role;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
@@ -776,23 +748,10 @@ pub mod dnssd {
             Some(record)
         }
 
-        /// Whether this endpoint can be paired with directly, as opposed to only through
-        /// long-polling.
-        #[must_use]
-        pub fn has_pairing_server(&self) -> bool {
-            self.pairing_url.is_some()
-        }
-
         /// The subtypes to register under.
         #[must_use]
         pub fn subtypes(&self) -> Vec<&'static str> {
             self.roles.iter().map(|r| r.service_subtype()).collect()
-        }
-
-        /// Long-polling is only ever offered by a LAN endpoint.
-        #[must_use]
-        pub fn is_consistent_with(&self, deployment: Deployment) -> bool {
-            self.longpolling_url.is_none() || deployment == Deployment::Lan
         }
     }
 }
@@ -884,15 +843,18 @@ mod tests {
         assert!(!rendered.contains("SuperSecret"), "{rendered}");
         let access = AccessToken::new("hunter2");
         assert_eq!(alloc::format!("{access:?}"), "AccessToken(<redacted>)");
+        // Base64 of 32 bytes is 44 characters.
+        assert_eq!(AccessToken::from_entropy(&[0; 32]).as_str().len(), 44);
     }
 
     #[test]
-    fn a_token_needs_the_entropy_the_specification_demands() {
-        assert!(AccessToken::from_entropy(&[0u8; 31]).is_err());
-        let token = AccessToken::from_entropy(&[0u8; 32]).unwrap();
-        // Base64 of 32 bytes is 44 characters.
-        assert_eq!(token.as_str().len(), 44);
-        assert_eq!(CommunicationToken::lifetime(), Duration::from_secs(30));
+    fn a_list_skips_the_values_of_the_future() {
+        #[derive(Deserialize)]
+        struct Body(#[serde(deserialize_with = "known_values")] Vec<CommunicationProtocol>);
+        let body: Body = serde_json::from_str(r#"["MQTT","WebSocket"]"#).unwrap();
+        assert_eq!(body.0, [CommunicationProtocol::WebSocket]);
+        assert!(serde_json::from_str::<Body>("[1]").is_err());
+        assert!(serde_json::from_str::<Body>("\"WebSocket\"").is_err());
     }
 
     #[test]
@@ -923,20 +885,6 @@ mod tests {
             ChallengeResponse::compute(&[0u8; 31], &token(), &binding),
             Err(ConnectError::WeakSecret { need: 32, .. })
         ));
-    }
-
-    #[test]
-    fn a_fingerprint_is_read_with_or_without_colons() {
-        let colons = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
-                      AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
-        let plain = colons.replace(':', "");
-        assert_eq!(
-            HmacBinding::from_hex_fingerprint(colons).unwrap(),
-            HmacBinding::from_hex_fingerprint(&plain).unwrap()
-        );
-        // And a fingerprint that is not a SHA-256 is refused.
-        assert!(HmacBinding::from_hex_fingerprint("AABB").is_err());
-        assert!(HmacBinding::from_hex_fingerprint("nonsense").is_err());
     }
 
     #[test]
@@ -997,23 +945,11 @@ mod tests {
         let back =
             ServiceRecord::from_txt([("txtvers", "1"), ("pairingUrl", "https://x.local/pairing/")])
                 .unwrap();
-        assert!(back.has_pairing_server());
+        assert!(back.pairing_url.is_some());
 
         // A record with neither URL is useless and is refused.
         assert!(ServiceRecord::from_txt([("txtver", "1")]).is_none());
         // As is one from a future version of the specification.
         assert!(ServiceRecord::from_txt([("txtver", "2"), ("pairingUrl", "x")]).is_none());
-    }
-
-    #[test]
-    fn long_polling_is_a_lan_only_arrangement() {
-        use dnssd::ServiceRecord;
-        let record = ServiceRecord {
-            longpolling_url: Some("https://rm.local/pairing/".into()),
-            roles: alloc::vec![Role::Rm],
-            ..ServiceRecord::default()
-        };
-        assert!(record.is_consistent_with(Deployment::Lan));
-        assert!(!record.is_consistent_with(Deployment::Wan));
     }
 }

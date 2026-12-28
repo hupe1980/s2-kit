@@ -1,7 +1,9 @@
 +++
 title = "S2 Connect"
-description = "Discovery, pairing and session initiation in s2-kit: version discovery, the mutual HMAC challenge-response, why LAN trust runs backwards, per-pairing secrets, the two-phase access token commit, and what unpairing ends."
+description = "S2 Connect in Rust: discover, pair and connect two S2 nodes. Covers LAN certificate trust, the HMAC challenge-response, access tokens, the WebSocket and unpairing."
 weight = 40
+[extra]
+seo_title = "S2 Connect in Rust: discovery, pairing and TLS"
 +++
 
 S2 itself does not specify a transport. **S2 Connect** is the specification for IP: how
@@ -21,7 +23,7 @@ that secret becomes a WebSocket.
 The protocol is `connect::proto`: pure state machines, `no_std`, behind the `connect`
 feature. `connect-client` and `connect-server` drive it over HTTPS and imply it.
 
-## URLs carry no version; the index does
+## URLs and API versions
 
 Every URL one endpoint gives another — a DNS-SD `pairingUrl`, a typed URL, the
 `initiateSessionUrl` from pairing — is **unversioned**: `https://EVSE1038.local/`, not
@@ -46,7 +48,7 @@ A WAN node is always the communication server; when both are in the LAN, the CEM
 device developed solely for use as an RM in a LAN setup will never function as a
 communication server."
 
-## Trust runs backwards in a LAN
+## Trust in a LAN
 
 A LAN device such as `EVSE1038.local` presents a self-signed certificate that no public
 CA can vouch for. S2 Connect authenticates it with the **pairing token** the user carried
@@ -65,11 +67,12 @@ Only LAN pairing talks to an unauthenticated server, and `TlsPolicy` makes that 
 | `Pinned(fingerprint)` | yes, one certificate | every LAN connection *after* pairing |
 | `LanPairingOnly` | **no** | the four pairing requests, and nothing else |
 
-`Session::new` refuses `LanPairingOnly`.
+The first handshake of a pairing fixes the leaf certificate, and a later connection of the
+same pairing that presents another is refused. TLS 1.3 is the only version spoken.
 
-A pin is the SHA-256 fingerprint of the certificate, 32 bytes to persist beside the access
-token: `Paired::pin()` after a LAN pairing, or the `certificateFingerprint` a client posted
-when it is to be the communication server (6B). A handshake passes when the leaf *is* the
+A pin is the SHA-256 fingerprint of the certificate, stored in the `Peer` record: from the
+captured chain after a LAN pairing, or the `certificateFingerprint` a client posted when it
+is to be the communication server (6B). A handshake passes when the leaf *is* the
 pinned certificate, or when a certificate in the presented chain is and the leaf validates
 against it — so a server that omits its root from the chain still connects.
 
@@ -77,7 +80,7 @@ Fingerprints are written as plain lowercase hexadecimal; colon-separated input i
 read. `certificateFingerprint` names the **CA**, while the HMAC binds the leaf
 ([erratum E19](@/docs/errata.md)).
 
-## The exchange is mutual, and a round trip apart
+## The challenge-response
 
 The client challenges first and the server answers in the same round trip; the server's
 challenge is answered one request *later*.
@@ -95,9 +98,13 @@ challenge is answered one request *later*.
 ## Brute force
 
 The server must delay its answer by at least a second and handle attempts for a node
-sequentially. Both live in the **state machine**: `poll_response` returns `None` until the
-second has elapsed, and a *refused* attempt consumes the rate-limit slot like a successful
-one.
+sequentially. Both live in the **state machine**: `PairingServer::request_pairing` returns
+the answer together with the instant before which it may not be sent, and a *refused*
+attempt consumes the rate-limit slot like a successful one.
+
+Both directions of the challenge-response use the same formula, so a server's challenge
+could be sent back to another node that holds the same token. s2-kit marks the challenges
+it makes and refuses them from a client ([erratum E33](@/docs/errata.md)).
 
 These rules bound **online** guessing only. `requestPairing` returns `HMAC(C_c, T ‖ F)`
 for a caller-chosen challenge, and `F` is public, so one reachable request allows an
@@ -108,16 +115,43 @@ seconds of GPU time. Use tokens longer than the minimum
 ## One secret per pairing
 
 The access token is generated **per pairing** from the operating system's CSPRNG
-(`S2C §8A`: "**must**"). The host gives `PairingService` only where to connect and which
-CA it uses:
+(`S2C §8A`: "**must**"). The host says only where to connect and which CA it uses:
 
 ```rust,ignore
-let pairing = PairingService::lan(store, endpoint, identity.leaf)
-    .as_communication_server(CommunicationServer {
-        initiate_session_url: "https://hub.local/".into(), // no version
-        ca: Fingerprint::of(&identity.ca),
-    });
+use s2_kit::connect::proto::{CommunicationServer, EndpointDescription};
+use s2_kit::connect::server::{Endpoint, LocalSubnets, lan_router, serve};
+use s2_kit::connect::tls::LanCa;
+
+// Made at the first start with `LanCa::generate()?`, stored with `to_pem()`.
+let ca = LanCa::from_pem(&pem)?;
+let identity = ca.issue(["hub.local"])?;
+
+let endpoint = Arc::new(
+    Endpoint::lan(store, EndpointDescription::default(), identity.leaf)
+        .with_communication_server(CommunicationServer {
+            initiate_session_url: "https://hub.local/".into(), // no version
+            websocket_url: "wss://hub.local/s2".into(),
+            ca: identity.ca,
+        })
+        .on_event(|event| println!("{event:?}")),
+);
+let app = lan_router(endpoint.clone(), LocalSubnets::detect()?);
+serve(listener, identity.server_config()?, app, shutdown).await;
 ```
+
+**Keep the CA.** Paired devices pin it, so an endpoint that starts with another one has to
+be paired again with all of them. A new leaf from the same CA is fine.
+
+### The store
+
+`store` implements `server::Store`: `nodes`, `pairing_token`, `pairings`, `save` and
+`remove`, each returning a `Result`. The endpoint writes **before** it answers, so an error
+is a `500` and the peer tries again with what it has. `PairedNode` is the record, `serde`
+all the way through; it holds secrets. `Memory` is the implementation for tests.
+
+`PairedNode::access` says who connects: `Access::Server` when the peer does, and
+`Access::Client(peer)` when this side does, with the `Peer` that `client::Session` takes. A
+pairing made by this side's `client::Pairing` enters through `Endpoint::adopt`.
 
 Pairings are stored under a `PairingKey { local, remote }`. Both halves are needed because
 "a CEM can be paired with multiple RMs at the same time": a WAN endpoint hosting a
@@ -132,19 +166,31 @@ lost reply from losing the pairing:
 - `confirmAccessToken` is authenticated with the **replacement**; presenting it proves you
   stored it.
 
-Before that confirmation, **both** tokens are accepted. A client that crashed in between
-retries with whichever it has; the store keeps the ordered list the specification asks for.
+Until then the token you hold stays in force. A client that crashed in between has both and
+tries each. So the replacement must be on disk **before** it is presented, and
+`Session::initiate` takes the function that puts it there:
 
-The confirmation deadline is fifteen seconds. A late one is refused and changes nothing,
-so the client's token keeps working. `Session::initiate` is ready for another attempt
-after every error, with `Session::backoff` saying how long to wait — except
-`NoLongerPaired`, which requires pairing again.
+```rust,ignore
+let peer: Peer = serde_json::from_slice(&std::fs::read(path)?)?;
+let mut session = Session::new(peer)?;
+let credentials = session
+    .initiate(|peer| std::fs::write(path, serde_json::to_vec(peer)?))
+    .await?;
+```
+
+If the function fails, nothing has changed and the error is `Error::Store`.
+
+The confirmation deadline is fifteen seconds. A late one is refused and changes nothing.
+After an error, `Error::is_transient` says whether to wait for `Session::backoff` and try
+again; `Error::is_unpaired` says that the server has forgotten this node, and only a new
+pairing helps.
 
 ## The WebSocket token
 
 `confirmAccessToken` returns a `websocketUrl` and a `websocketToken`. s2-kit keeps the
 token on the server and checks the upgrade's `Authorization` header against it. The token
-is valid for **one** connection and thirty seconds; reusing it is a `401`.
+is valid for **one** connection and thirty seconds; reusing it is a `401`. A token and its
+connection belong to one pairing and end with it.
 
 ```rust,ignore
 use s2_kit::connect::server::websocket_router;
@@ -174,8 +220,8 @@ immediately." `websocket_router` registers every socket it accepts, and each of 
 closes it:
 
 - the client calls `unpair`;
-- the host calls `SessionService::unpair_remote(key)` — which also answers the next
-  `initiateSession` with `NoLongerPaired`, once, so the peer stops retrying;
+- the host calls `Endpoint::unpair(key)`, which also answers the peer's next
+  `initiateSession` with `NoLongerPaired`, so it stops retrying;
 - a pairing is replaced: the same two nodes pair again, or a Resource Manager pairs with a
   new CEM ("A RM can only be paired with one CEM at a time").
 
@@ -189,7 +235,7 @@ On the client side, dial with the policy pairing produced:
 let socket = WebSocket::connect_with_policy(
     &credentials.websocket_url,
     Some(credentials.websocket_token.as_str()),
-    &paired.policy(),          // the pinned CA, not the public PKI
+    &session.policy(),         // the pinned CA, not the public PKI
 ).await?;
 ```
 
@@ -207,6 +253,10 @@ subnet is the access control.
 | `router(endpoint)` | the authenticated pairing and session-initiation operations | nothing |
 | `lan_router(endpoint, subnets)` | those **plus** the LAN-only ones, behind the subnet check | `LocalSubnets` — loopback excluded unless `allowing_loopback()`, since behind a reverse proxy every request comes from `127.0.0.1` |
 | `websocket_router(endpoint, path, handler)` | the S2 WebSocket, behind the communication token | a handler |
+
+`serve` runs any of them over TLS and takes the limits on connections and time from
+`Limits`: 256 connections, 32 from one address, 10 seconds for a handshake, 30 for a
+request. `serve_with` changes them.
 
 A WAN endpoint mounts `router`, and the absent routes answer `404` as the specification
 recommends. `lan_router` cannot be built without the subnets. An RM in a LAN mounts no
@@ -246,12 +296,10 @@ at all you get an `Error` naming the two features and `install_default`.
 
 | Feature | Backend | Pick it for |
 |---|---|---|
-| `tls-ring` *(default)* | `ring` 0.17 | Cross-compiling without `cmake` or a C toolchain — what a gateway build needs. Maintained by the `rustls` team; the unmaintained advisory covers only versions before 0.17. |
-| `tls-aws-lc-rs` | `aws-lc-rs` | `rustls`'s own default: FIPS-certifiable, faster, post-quantum key exchange. Costs a vendored BoringSSL and a `cmake` build. |
+| `tls-aws-lc-rs` *(default)* | `aws-lc-rs` | `rustls`'s own default: post-quantum key exchange, FIPS-certifiable. It compiles C, and some targets need `cmake` for it. |
+| `tls-ring` | `ring` 0.17 | Targets that `aws-lc-rs` does not build for. Set `default-features = false` and name `std`, `uuid` and `tls-ring`. |
 
-Only one is linked, and CI runs the end-to-end pairing suite on each. On post-quantum: S2
-Connect rotates the access token on **every** session initiation, so a recorded handshake
-broken later yields an already-retired credential.
+Only one is linked, and CI runs the end-to-end pairing suite on each.
 
 ## Trying it
 
